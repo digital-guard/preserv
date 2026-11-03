@@ -233,3 +233,12 @@ CO _pk0006.02 - python01 (09:02-13:07 UTC, rc=0, 14742 s)
   A particao com divipola ::text funcionou (nenhum erro int = text) -> a mudanca do yaml esta certa.
   Correcao no python01 (any_load): false fixo no any_load_loop (feita as 13:11 UTC na sessao airflow01-af, conferida aqui).
   Nao re-rodado: pendente para o Carlos decidir (exige apagar o componente 261 do ingest20; 22,8 M linhas, passaria das 21h).
+
+CO _pk0006.02 - python01, 2a rodada, com false (13:46-23:34 UTC): INTERROMPIDA, nao terminou
+  Causa: as 23:34:45 UTC o container pg_felipe_16 foi parado e recriado (docker compose, imagem felipe-postgres:latest
+  gerada as 23:33:04; Dockerfile alterado as 23:31:54; postgresql-16-fwa-br_2.1.1 na pasta as 23:25:57). Nao foi crash
+  nem falta de memoria (oom=false; "database system was shut down"). Autoria ainda nao confirmada.
+  Estado no ingest20: componente 1384, 12.269.579 de 22.822.941 linhas lidas, 8.613.772 aceitas, 3.655.806 descartadas
+  (3.655.786 duplicados, 20 fora da jurisdicao); 676 valores de divipola nas aceitas, de 1123. proc_step=2.
+  Confirmado ate aqui: com false as particoes seguintes carregam, sem "data ingested before" e sem erro int = text.
+  Dados incompletos. Nao re-rodado: recomecar exige apagar o componente 1384; aguardando o Carlos.

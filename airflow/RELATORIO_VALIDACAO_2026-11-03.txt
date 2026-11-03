@@ -72,7 +72,9 @@ CO _pk0006.02 (txt, partition_by)      makefile falha                template: c
                                        (divipola); so a 1a entrou, 2138 de 2761 (623 duplicados); as outras 1122
                                        (~13 s cada) foram recusadas com "data ingested
                                        before": o python passava p_check_file_id_exist=true no any_load_loop e o
-                                       template passa false. Corrigido no python01 (nao re-rodado, aguarda o Carlos). O ::text do yaml funcionou (sem erro int=text).
+                                       template passa false. Corrigido no python01 2a rodada INTERROMPIDA as 23:34 UTC: container
+                                       pg_felipe_16 recriado. Ficaram 8.613.772 aceitas (12.269.579 de 22.822.941
+                                       lidas), incompleto; ver VALIDACAO. O ::text do yaml funcionou (sem erro int=text).
 
 PUBLICACAO (mesmo CALL oficial) ingest21 (makefile) x ingest20 (python), 16 pacotes
   IGUAL ou EQUIVALENTE em todos os layers, exceto os mesmos casos da ingestao (Joinville block/parcel, Caxias parcel,
