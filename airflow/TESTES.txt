@@ -1,3 +1,7 @@
+ATENCAO (2026-11-03): a validacao completa contra o makefile oficial esta em VALIDACAO_2026-11-03.txt.
+Conclusoes deste arquivo como "limite do SQL" / "so publica um file_id" estavam ERRADAS: era o python01
+criando um componente por arquivo (corrigido em 2026-11-02, como no template: um componente por layer).
+
 PLANO DE VALIDACAO: INGESTOES FORA DO PADRAO
 ============================================
 
@@ -30,7 +34,7 @@ CASOS COM ZIP JA NO PK21
     outros: GovernadorValadares, Niteroi, RibeiraoPreto, SaoPaulo, Jacarei, Umuarama
  4  geojson2sql pequeno (colunas jgeom/properties)                           preserv-BR/data/RS/Bage/_pk0082.01          via                       0.4  pendente
     outros: Brusque
-22  shapefile dentro de .rar                                                 preserv-BR/data/AC/RioBranco/_pk0042.01     via                       0.3  pendente
+22  shapefile dentro de .rar                                                 preserv-BR/data/AC/RioBranco/_pk0042.01     via                       0.3  OK (lote 2026-11-01; reteste 2026-11-02 39 s)
     outros: Manaus, CachoeiroItapemirim e mais 18 pacotes
  3  gdb2sql com sql_select (sem view) + varios layers do mesmo .rar          preserv-BR/data/MG/Contagem/_pk0009.01      block, nsvia              23   via ok; block/nsvia pendente
     outros: Serra, PR/_pk0059.01, SaoGoncaloAmarante
@@ -47,7 +51,11 @@ CASOS QUE PRECISAM BAIXAR O ZIP
     outros: Maringa, Umuarama, Jacarei, Cabreuva
  5  geojson > 150 MB (splitGeojson) + join geoaddress_ext x address_cmpl    preserv-BR/data/RJ/RioJaneiro/_pk0078.02    block; geoaddress+address 159  pendente
     em geojson
- 6  ogr2ogr com DXF (sql_view usa ST_MakePolygon)                            preserv-BR/data/BA/Salvador/_pk0050.01      parcel                    ?    pendente
+ 6  ogr2ogr com DXF (sql_view usa ST_MakePolygon)                            preserv-BR/data/BA/Salvador/_pk0050.01      parcel                    ?    LENTO: any_load > 1h30 na deduplicacao
+    938.931 poligonos; insercao termina em ~25 min e a etapa de duplicados (kx_ghs9) nao termina em 1h30.
+    Mesmo problema do makefile (Salvador nunca foi publicado no CutGeo). Investigar kx_ghs9: em Manaus
+    building, 69.234 feicoes 'duplicadas' cairam num unico grupo kx_ghs9. O lote agora limita cada SQL a
+    --sql-timeout (default 3600 s): o layer falha com retry e o lote segue para a proxima cidade.
  7  ogr2ogr com method_opts "-nlt CONVERT_TO_LINEAR -nlt PROMOTE_TO_MULTI"   preserv-BR/data/SP/Itu/_pk0024.01           via                       1.1  pendente
     (gpkg); outros: Serra
  8  gdb2sql com method_opts "-nlt POLYGON"                                   preserv-BR/data/ES/Serra/_pk0005.01         parcel                    23   pendente
@@ -66,6 +74,11 @@ CASOS QUE PRECISAM BAIXAR O ZIP
 19  buffer_type 3 + layer datagrid                                           preserv-CO/data/_pk0006.01                  datagrid                  61   pendente
 20  layer blockface + orig_subfilename                                       preserv-BR/data/_pk0001.04                  blockface                 ?    pendente
 21  charset ISO-8859-15 + cadvia                                             preserv-BR/data/SC/Florianopolis/_pk0053.01 cadvia                    12   pendente
+25  shapefile de PONTOS (geoaddress) + campos DBF 'Real (19.11)'             preserv-BR/data/AM/Manaus/_pk0071.01        geoaddress, nsvia, parcel 112  OK apos correcao (2026-11-01)
+    Achado pelo lote: ogr2ogr com PROMOTE_TO_MULTI gerava MULTIPOINT (any_load descarta 100% do geoaddress)
+    e NUMERIC(19,11) estourava ('numeric field overflow'); shp2pgsql usa POINT e float8. python01 agora
+    usa -lco PRECISION=NO e so promove a MULTI quando o shapefile nao e de pontos; layer com 0 feicoes
+    aceitas passa a ser erro no relatorio (antes aparecia 'ok').
 
 
 FORA DO ESCOPO
@@ -93,3 +106,67 @@ REGISTRO DOS TESTES
 2026-10-31  PortoAlegre _pk0018.01  3 layers      python01+02: geojsons identicos ao CutGeo (nsvia byte a byte; geoaddress/via so ordem)
 2026-11-01  Contagem    _pk0009.01  via (gdb)     16025/16020/5, 1834 km, srid 31983 = makefile
 2026-11-01  Argentina   datalake    jurisdicoes   2138 municipios + 7 doadores + 2 pacotes cadastrados (item 24 resolvido)
+2026-11-01  VillaGiardino _pk0002.01 3 layers     yaml normalizado (sql_select com '=' era descartado em silencio); nsvia 17, parcel 9332, via 1367
+2026-11-01  RioBranco   _pk0042.01  todos (.rar)  lote: rc=0 em 119 s (caso 22)
+2026-11-01  Manaus      _pk0071.01  geoaddress    19217/19261 apos correcao (caso 25); nsvia 63/63 com campos float8; parcel/block em reexecucao
+2026-11-02  Joinville   _pk0035.01  via           makefile oficial em ingest21 = python01: 16364/16788 (yaml com 'a' normal, nao NBSP)
+2026-11-02  VillaGiardino _pk0002.01 3 layers     makefile oficial (optim.generate_makefile) em ingest21 = python01: 17, 9332, 1367
+2026-11-02  lote problematicos (ingest20 recriado): Araucaria, RN _pk0149 (310 s), PE Miraflores, UY x3, VE Baruta, PuertoMontt,
+            Joinville, Jundiai, Goiania (publish 119 s), CL _pk0004, Cali (602 s) OK; CO _pk0006.02 (int=text) e CO _pk0003.01
+            (geoaddress em linhas) falham como previsto; Cusco falha: sql_select com identificadores entre aspas duplas
+            ("INSCRINRO"), que sql_parse_selectcols do any_load nao aceita (makefile idem). osm2sql pulados.
+2026-11-02  lote Carlos parte A: PortoAlegre 102 s, SaoPaulo 3293 s (195 componentes), Joinville 109 s, Jundiai 273 s,
+            Goiania 242 s: 5/5 ok (ingestao + publicacao de teste). Skipped so os multiarquivo (SP building/parcel, Joinville parcel).
+2026-11-02  lote Carlos parte B: RioJaneiro ingest 5405 s + publish 539 s OK (parcel 990651); Bogota 659 s + 586 s OK.
+            Achado: enable_nestloop=off global era errado: com feature_asis grande (16 M linhas, 9 GB) as buscas por
+            (file_id,kx_ghs9) largam o indice (RJ via > 30 min). Agora python01 faz ANALYZE feature_asis antes de cada
+            any_load e desliga nested loop so com < 500 mil linhas (DG_INGEST_NESTLOOP_SMALL). RJ via voltou a 442 s.
+
+LOTE COMPLETO 2026-11-01/02 (run.sh serial, ingest20, 107 pacotes)
+  passo 1 (ingestao)  : 96 rodados, 86 ok, 10 com erro; parou no 97 (MX _pk0002.01 bateu --timeout 4h e um bug do
+                        python00 no tratamento do timeout derrubou o lote; corrigido: Popen+killpg, cancel_orphans).
+                        11 pacotes nao ingeridos (MX, PE, PY, SR, UY, VE: quase todos osm2sql ou pequenos).
+                        242 layers ok no CSV de metricas, 22,7 M feicoes aceitas; 6020 componentes (blockface/particoes).
+  passo 2 (publicacao): 107 rodados, 93 ok, 14 com erro, 611 min. Nenhum erro e dos scripts python: sao limites
+                        das procedures SQL (ppublicating_geojsons/feature_asis_export/any_load) e nenhum dos 14
+                        pacotes tem publicacao previa no CutGeo pelo makefile.
+  erros de ingestao e correcoes:
+    Joinville via, Jundiai via+building : shapefile com campo proprio 'gid' (FID=gid colide). python01: FID=ogc_fid e
+                                          renomeia como o shp2pgsql (__gid). Reteste OK (16364, 14000, 306544).
+    PuertoMontt via                     : o yaml escreve $'' no regex, que o make expande para ' ($' e variavel vazia).
+                                          python01 passou a expandir como o make (subst_make). YAML NAO SE ALTERA (quebra o makefile).
+    Curitiba geoaddress                 : sql_select sobre colunas que nao existem (geojson2sql carrega properties/jgeom).
+                                          Decisao do Carlos: ignorar Curitiba; yaml revertido ao original.
+    CL _pk0004.01 block, CO _pk0003.01 geoaddress/via : arquivos internos em subpasta (R01/, shp/); o 7z so filtra
+                                          subpastas com -r. python01 passa -r. Reteste: CL block OK (45 componentes, um por
+                                          regiao/arquivo, 184 s); CO via OK (2 componentes, 182993 + 6406). CO geoaddress:
+                                          os shapefiles NOMENCLATURA_DOMICILIARIA sao LINHAS (rotulos), geoaddress exige
+                                          ponto -> 100% invalid_type, igual no makefile. PENDENTE (yaml: ST_Centroid? decisao do Carlos).
+    _pk0001.05 geoaddress               : orig_subfilename com classes [0-9][0-9]_[A-Z][A-Z]; o 7z nao entende []:
+                                          python01 extrai o arquivo interno inteiro e deixa o glob resolver (OK, 28 zips).
+                                          sql_view usa \\" (aspas via bash no makefile): python01 agora traduz para ".
+                                          NAO reingerido: e o CNEFE inteiro, 111 milhoes de linhas em 21 GB de CSV; no
+                                          ritmo do any_load (~7 mil feicoes/s) so a insercao levaria > 4 h. PENDENTE (decisao).
+                                          address (file 2, RELATORIO_DTB) OK em 15 s.
+    _pk0001.03 address                  : o zip so tem .xls/.ods (RELATORIO_DTB_BRASIL_MUNICIPIO) e nao ha conversor
+                                          de .xls no pk21 (xlsx2csv nao le BIFF). Makefile tambem nao resolve. PENDENTE.
+    CO _pk0006.02 geoaddress            : any_load com partition_by compara coluna int com texto
+                                          ('WHERE divipola = $$x$$::text' -> integer = text). Bug no any_load (SQL);
+                                          paliativo possivel no yaml: partition_by: divipola::text. PENDENTE (decisao do Carlos).
+    BA _pk0150.01 geoaddress            : any_load > 1 h (timeout). Mesma classe de lentidao do MX (15 M pontos, > 4 h).
+  erros de publicacao:
+    timeout 1 h (Goiania parcel, RJ geoaddress+parcel, Bogota geoaddress, MX geoaddress): o statement_timeout vale
+        para o CALL inteiro. Isolados, Goiania parcel = 82 s e RJ parcel = 342 s (471 geojson).
+        CAUSA RAIZ (2026-11-02, RJ geoaddress em reteste): as tabelas de rascunho (hcode.distribution_reduce,
+        publicating_geojsons_p3exprefix_aux, p2distrib) sao esvaziadas e recarregadas a cada layer; o autovacuum as
+        analisa vazias (pg_class: reltuples=0, relpages=24656) e o planejador estima 1 linha -> Nested Loop Left Join
+        em hcode.distribution_reduce_pre_raw_alta entre 764 mil linhas e o agregado (e no join do p3a). Aleatorio,
+        porque depende de quando o autovacuum passa. Paliativo no python02: SET enable_nestloop = off na sessao
+        (DG_PUBLISH_NO_NESTLOOP=1). Correcao definitiva (SQL, decisao do Carlos): ANALYZE das tabelas de rascunho
+        dentro das procedures logo apos carrega-las. DG_PG_AUTOEXPLAIN=60 grava no log do Postgres o plano de
+        qualquer SQL interno que passe de 60 s.
+    'more than one row' (Araucaria nsvia, Joinville parcel, SaoPaulo building+parcel, CO _pk0003 parcel, Cali
+        parcel+nsvia, _pk0001.04 blockface): orig_filename em lista = um componente por arquivo; ppublicating_geojsons
+        publica um unico file_id. python02 agora marca 'skipped: NAO SUPORTADO' em vez de erro. Limite do SQL.
+    'case not found' (_pk0147.01 e RN _pk0149.01 geopoint): feature_asis_export nao trata a classe geopoint. skipped.
+    'not found in vw03full_layer_file' (CL _pk0001.01, MX _pk0001.01): layers osm2sql; python02 agora pula como o python01.

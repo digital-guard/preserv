@@ -29,6 +29,13 @@ Nenhum banco é fixo no código:
 | `--pg-db` (obrigatório) | `DG_PG_DB` | nenhum |
 | `--pg-uri` | `DG_PG_URI` | `postgres://postgres@localhost` |
 | `--pg-datalake` (só python03) | `DG_PG_DATALAKE` | `dl05s_main` |
+| memória da sessão | `DG_PG_WORK_MEM`, `DG_PG_MAINT_MEM` | `256MB`, `512MB` (o container usa 4 MB; sem isso o `any_load` derrama para disco) |
+| métricas de desempenho | `DG_METRICS` | `<pg_io>/metrics/ingest_metrics.csv`: uma linha por layer ingerido com MB da fonte, feições, segundos de extração/carga/any_load e feições por segundo, acumulado entre execuções (o run.sh usa /dados/carlos/metrics/) |
+| limite por comando SQL | `DG_PG_SQL_TIMEOUT` / `--sql-timeout` | `0` (sem limite); o `python00_batch` usa `3600` s para que um `any_load` que não termina vire erro do layer e o lote siga. Atenção: o limite vale para o `CALL` inteiro (`ppublicating_geojsons` com seus COMMITs internos), não por passo |
+| plano dos SQL lentos | `DG_PG_AUTOEXPLAIN` | `60`: carrega `auto_explain` na sessão e grava no log do Postgres (`docker logs pg_felipe_16`) o plano de todo SQL, inclusive os internos de `any_load`/`ppublicating_geojsons`, que passar de N segundos; `0` desliga |
+| plano da ingestão | `DG_INGEST_NESTLOOP_SMALL` | `500000`: antes de cada `any_load` o python01 roda `ANALYZE ingest.feature_asis` e desliga o nested loop só enquanto a tabela tiver menos linhas que isso. Banco novo: a estatística diz "poucas linhas" e a deduplicação vira Nested Loop quadrático entre os CTEs de duplicados (RN _pk0149.01: 325 s num banco cheio, > 20 min num novo). Banco cheio: sem nested loop as buscas por `(file_id, kx_ghs9)` largam o índice e viram varreduras de 9 GB (RJ via: 414 s contra > 30 min). `0` desliga o ajuste |
+| plano da publicação | `DG_PUBLISH_NO_NESTLOOP` | `1`: o python02 roda `SET enable_nestloop = off` na sessão. As tabelas de rascunho de `ppublicating_geojsons` são esvaziadas a cada layer e o autovacuum as analisa vazias; o planejador então estima 1 linha e escolhe Nested Loop sobre centenas de milhares de linhas (lote 2026-11-01: Goiânia parcel > 1 h, isolado 82 s). `0` desliga. Correção definitiva seria um `ANALYZE` dentro das procedures após carregar as tabelas |
+| nome da sessão | `--app-name` | `application_name` da conexão (default `dg_<script>`); o lote passa `dg_<pacote>.<passo>` e, se matar um passo por `--timeout`, cancela no servidor o SQL que ficou rodando com esse nome |
 
 Ex.: `--pg-uri postgres://postgres@localhost:5499 --pg-db ingest_teste` usa o container
 `pg_carlos_16`. O banco de ingestão precisa ter sido criado com `make ini_ingest pg_db=…`.
@@ -53,7 +60,7 @@ cd /var/gits/_dg/preserv/airflow
 P=/var/gits/_dg/preserv-BR/data/RS/PortoAlegre/_pk0018.01
 
 python3 python01_ingest.py  $P --pg-db ingest20                 # ingestão + relatório
-python3 python02_publish.py $P --pg-db ingest20 --out-root /tmp/pg_io/cutgeo_test  # teste, sem tocar no CutGeo
+python3 python02_publish.py $P --pg-db ingest20 --out-root /dados/carlos/cutgeo_test  # teste, sem tocar no CutGeo
 python3 python02_publish.py $P --pg-db ingest20 [--git-commit]  # geojsons no CutGeo real
 python3 python03_promote.py $P --pg-db ingest20 --regenerate    # fila de aprovação + README/reproducibility
 python3 python03_promote.py $P --pg-db ingest20 --approve       # aprovação no datalake
@@ -159,3 +166,20 @@ Configuração na máquina do Airflow:
 3. Variables opcionais: `dg_ssh_conn_id`, `dg_preserv_airflow`, `dg_pg_uri`, `dg_mail_to`, `dg_python`.
 4. SMTP em `airflow.cfg` para o e-mail de falha (`on_failure_callback`); o de resultado é
    enviado pelo próprio script no pk21 (`DG_SMTP_*` no ambiente do `carlos`).
+
+## Validacao contra o makefile oficial (sql/)
+
+Rodar o mesmo pacote pelo makefile (ingest21) e pelo python01 (ingest20) e comparar:
+
+| arquivo | o que faz |
+|---|---|
+| `sql/valida_pacote.sh <pacote>` | make me + make all_layers [all_joins] em ingest21 (so se o pacote ainda nao esta la), python01 em ingest20, compara |
+| `sql/valida_lista.sh <pacote> ...` | o anterior para varios pacotes; resumo em /dados/carlos/logs/validacao/resumo.txt |
+| `sql/compara_ingestao.sql` | por layer: componentes, n original, n feature_asis, md5 da geometria e das propriedades; cadastro |
+| `sql/compara_norm.sql` | igual, ignorando a ordem de properties_agg e (md5_conteudo) a numeracao feature_id |
+| `sql/compara_join.sql` | conjuntos do join: A com par em B, A sem par, chaves repetidas em B, B sem par |
+| `sql/publica_lista.sh` / `sql/publica_mk_lista.sh` | python02 --out-root do ingest20 / ingest21 e comparacao |
+| `sql/compara_cutgeo.py <pasta1> <pasta2>` | compara duas publicacoes (IGUAL / EQUIVALENTE / DIFERENTE: prop_dif, geom_dif) |
+| `sql/valida_bash_lista.sh <pacote> ...` | bash01 em ingest21 comparado com o make direto guardado |
+
+Resultado e divergencias explicadas: `VALIDACAO_2026-11-03.txt`.

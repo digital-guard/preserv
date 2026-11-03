@@ -1,0 +1,224 @@
+VALIDACAO DO PYTHON CONTRA O CODIGO OFICIAL (makefile) - 2026-11-03, das 04h as 21h (horario de Brasilia)
+======================================================================================================
+
+Regra: o certo e o codigo oficial (templates preserv/src/maketemplates + funcoes SQL ingest.*).
+O python so pode divergir quando o resultado for o mesmo e servir para mais casos; toda divergencia e
+mostrada ao Carlos. Nao alterar yaml, exceto os dois casos autorizados (com comentario de uma linha).
+
+0. Antes de comecar: conferir no psql se o Peter esta usando o servidor (pg_stat_activity). Se estiver ativo, esperar.
+
+1. Limpeza
+   - bancos ingest20 e ingest21: apagar e criar de novo pelo alvo oficial (preserv/src/makefile, ini_ingest):
+       psql postgres://postgres@localhost/postgres -c "DROP DATABASE ingest20"
+       cd /var/gits/_dg/preserv/src && make ini_ingest pg_db=ingest20
+       (idem ingest21; conferir antes que ninguem esta conectado nesses bancos; depois conferir que
+        ingest.vw06ingest_report existe e que ingest.fdw_feature_type responde)
+   - saidas: /dados/carlos/sandbox, /dados/carlos/cutgeo_test, /tmp/pg_io/batch, /tmp/pg_io/reports, /tmp/sandbox
+
+2. Preparacao
+   - yaml CO _pk0006.02: divipola como texto no sql_view (comentario: Carlos Henrique Rebollo)
+   - yaml Cusco _pk0001.01: sql_select sem aspas duplas nos nomes (comentario: Carlos Henrique Rebollo)
+   - instalar conversor de .xls (sudo) para _pk0001.03
+   - revisar as opcoes do ogr2ogr do python01 contra o template oficial, uma a uma
+
+3. Para cada pacote: makefile em ingest21 (comandos make direto), python01 em ingest20, comparar
+     cd /var/gits/_dg/<pacote>
+     TERM=xterm make me pg_db=ingest21 nointeraction=y < /dev/null
+     TERM=xterm make all_layers all_joins pg_db=ingest21 nointeraction=y < /dev/null
+     cd /var/gits/_dg/preserv/airflow
+     python3 python01_ingest.py /var/gits/_dg/<pacote> --pg-db ingest20 --no-mail
+     sql/compara_ingestao.sql nos dois bancos + diff ; sql/compara_join.sql quando houver join
+
+   pacote                                       o que testa
+   preserv-BR/data/RS/PortoAlegre/_pk0018.01    shapefile padrao, srid_proj
+   preserv-BR/data/PR/Araucaria/_pk0061.01      varios arquivos num layer
+   preserv-BR/data/SC/Joinville/_pk0035.01      varios arquivos, campo gid no shapefile, pasta com acento
+   preserv-BR/data/RS/CaxiasSul/_pk0069.01      csv cadastral + join
+   preserv-BR/data/SP/RibeiraoPreto/_pk0052.01  join com layer muito maior que o cadastro
+   preserv-BR/data/AC/RioBranco/_pk0042.01      shapefile dentro de .rar
+   preserv-BR/data/RS/Bage/_pk0082.01           geojson2sql
+   preserv-BR/data/MG/Contagem/_pk0009.01       gdb2sql
+   preserv-BR/data/MG/GovernadorValadares/_pk0039.01  xlsx + join
+   preserv-BR/data/SP/Itu/_pk0024.01            ogr2ogr (gpkg) com method_opts
+   preserv-BR/data/PE/Recife/_pk0010.01         Latin-1
+   preserv-BR/data/SP/Jundiai/_pk0025.01        Latin-1, campo gid Real
+   preserv-BR/data/PR/Toledo/_pk0079.01         shapefile Multi Point
+   preserv-CL/data/LL/PuertoMontt/_pk0002.01    sql_view com $'' (expansao do make)
+   preserv-CL/data/_pk0004.01                   rar dentro de rar, arquivos em subpasta
+   preserv-AR/data/X/VillaGiardino/_pk0002.01   Argentina
+   preserv-PE/data/CUS/Cusco/_pk0001.01         xlsx + join (apos ajuste do yaml)
+   preserv-BR/data/_pk0001.03                   xls (apos instalar conversor)
+   preserv-CO/data/_pk0006.02                   txt + partition_by (apos ajuste do yaml; grande, por ultimo)
+
+4. Publicacao: python02 com --out-root /dados/carlos/cutgeo_test e comparar com o CutGeo oficial
+   (/var/gits/_dg/preservCutGeo-<PAIS>2021) onde houver publicacao. O makefile NAO publica aqui
+   (escreveria no CutGeo oficial).
+
+5. Depois de tudo (python validado): testar os scripts bash. Recriar ingest21 (make ini_ingest), rodar
+     PG_DB=ingest21 bash bash/bash01_ingest.sh <pacote>
+   nos mesmos pacotes e comparar com o ingest20 do passo 3 (compara_ingestao.sql / compara_join.sql + diff).
+
+6. Relatorio ate as 21h: tabela por pacote/layer (igual / diferente e por que), divergencias do python
+   em relacao ao oficial, decisoes pendentes.
+
+REGISTRO DA EXECUCAO
+--------------------
+04:03 passo 0: Peter com sessao psql em br_grid (idle, ultima consulta 7 min antes). Aguardando 20 min.
+04:07-04:13 Peter rodou CREATE MATERIALIZED VIEW grid_bronze.cnefe2022_point (3 workers) e consultas manuais; 04:21 ainda ativo. Nova espera de 30 min.
+
+Passo 2 - revisao das opcoes do ogr2ogr (python01 x preserv/src/maketemplates/common003_shp2pgsql.mustache)
+  gdb2sql/ogr2ogr (isGdb/isOgr): python = template, mesmas opcoes
+     (-lco GEOMETRY_NAME=geom -overwrite -f PostgreSQL <arquivo> <orig_tabname> -nln <tab> -a_srs EPSG:<srid> <method_opts>).
+     Unica diferenca: o oficial roda o GDAL do docker ghcr.io/osgeo/gdal, o python o ogr2ogr do pk21 (versao pode diferir).
+  ogrWshp (isOgrWithShp): nenhum yaml usa; python nao implementa.
+  shp2sql (oficial = shp2pgsql -D [-W charset] [method_opts] -s srid), python emula com ogr2ogr:
+     GEOMETRY_NAME=geom, FID=gid      = shp2pgsql (coluna geom, chave gid serial)
+     campo gid no DBF -> __gid         = shp2pgsql
+     PRECISION=NO                      = shp2pgsql (N com decimais -> float8)
+     SPATIAL_INDEX=NONE                = shp2pgsql sem -I
+     PG_USE_COPY                       = shp2pgsql -D (COPY)
+     PROMOTE_TO_MULTI (linha/poligono) = shp2pgsql sem -S (nenhum yaml usa -S; method_opts de shp2sql nao aparece em nenhum yaml)
+     LAUNDER=YES                       ~ shp2pgsql (minusculas); conferir nomes com caracteres especiais nos diffs
+     SHAPE_ENCODING=charset            = -W charset. SEM charset: shp2pgsql assume UTF-8 e para em Latin-1;
+                                         ogr2ogr le .cpg/LDID e converte -> DIVERGENCIA (python cobre mais casos). Medir em Recife/Jundiai.
+     Multi Point -> -explodecollections POINT: shp2pgsql mantem MULTIPOINT -> DIVERGENCIA. Medir em Toledo.
+     srid_proj -> -a_srs <proj4>: shp2pgsql usa -s <srid custom>. Medir em Porto Alegre (srid em feature_asis).
+     aneis de poligono: ogr2ogr reorganiza aneis (Caxias: 2 parcels validos no ogr2ogr, invalidos no shp2pgsql).
+_pk0001.03 (xls): o template nao converte .xls (so isXlsx com codec XLSX); o makefile oficial tambem falha.
+     Nao instalar conversor nem inventar conversao; registrar como "falha igual no oficial".
+05:09 passo 1 feito (Peter ocioso ha 36 min): ingest20/21 recriados por make ini_ingest, vw06 e fdw_feature_type ok (37), saidas limpas.
+      sandbox do makefile /dados/carlos/sandbox_mk, do python /dados/carlos/sandbox (o /tmp e tmpfs de 12 GB).
+      ferramenta: sql/valida_pacote.sh e sql/valida_lista.sh; logs em /dados/carlos/logs/validacao/<pacote>/
+
+RESULTADOS (makefile ingest21 x python01 ingest20)
+  PortoAlegre _pk0018.01  geoaddress, nsvia, via: IGUAL (md5). Makefile rc=2 so porque o pacote nao tem alvo all_joins.
+  Araucaria _pk0061.01    via, nsvia (varios arquivos): IGUAL.
+  Joinville _pk0035.01    DIFERENTE, explicado:
+     parcel: makefile 3751, python 144323, CutGeo oficial 144323 (= python). O shp2pgsql atual do pk21 renomeia o campo
+             DBF _logradour para ___logradour e o sql_select do yaml (_logradour AS via) falha no lotes2020_uso; so entra
+             Lotes_rurais. O ogr2ogr mantem _logradour. Python reproduz a publicacao oficial; o makefile de hoje nao.
+     via:    mesmas geometrias e propriedades; so muda a ordem dentro de properties_agg (agregacao de duplicadas
+             sem ORDER BY no any_load oficial -> nao deterministico). Conteudo igual.
+     block:  makefile 5071 (= CutGeo oficial), python 5073. Quadras 3619 e 4738: shp2pgsql deixa "Ring Self-intersection"
+             (descartadas pelo any_load); ogr2ogr reorganiza os aneis e ficam validas. Mesma divergencia de Caxias.
+  CaxiasSul _pk0069.01    via, nsvia, cadparcel (102019): IGUAL. parcel: makefile 101928, python 101930; so os lotes
+             12185 e 70242 (aneis: invalidos no shp2pgsql, validos no ogr2ogr). Join aplicado igual nos demais.
+  RibeiraoPreto _pk0052.01 todos os layers + cadastro + join: IGUAL.
+  RioBranco _pk0042.01    via, nsvia, parcel: IGUAL. block: makefile 4864, python 4821 (43 "Nested shells" a mais).
+             Causa: sem --config OGR_ORGANIZE_POLYGONS o driver shapefile do GDAL 3.13 junta aneis de outro jeito.
+             Com OGR_ORGANIZE_POLYGONS=DEFAULT a tabela bruta fica byte a byte igual a do shp2pgsql (21430 de 21430).
+             CORRIGIDO no python01 (load_shp; so na emulacao do shp2sql, o ogr2ogr do template continua igual).
+             Testado tambem: Joinville quadras e Caxias lotes nao mudam (os 2+2 casos sao erro do arquivo:
+             "Hole lies outside shell" / anel auto-intersectante; o ogr2ogr sempre separa, o shp2pgsql mantem).
+             -> refazer RioBranco no fim, e os demais shp2sql para confirmar que nada mudou.
+  Bage _pk0082.01         geojson2sql: IGUAL.
+  Contagem _pk0009.01     gdb2sql, 5 layers: IGUAL normalizado (3 linhas de geoaddress com outra ordem em properties_agg).
+             Novo sql/compara_norm.sql: ordena properties_agg por feature_id; valida_pacote.sh mostra "IGUAL (normalizado)".
+  GovernadorValadares _pk0039.01  makefile rc=2: o template (isXlsx) converte para "<nome>.csv" mas chama
+             fdw_generate_direct_csv com "<nome>.unix_utf8.csv" (isUtf8 nao definido) -> cadparcel nao carrega, sem join.
+             python carrega cadparcel 69016 e faz o join (68919 de 68951 parcels com via/hnum). CutGeo oficial publicado
+             TEM os dados do cadastro (ex. ref 01010030024 = RUA VICENTE PIFANO, 203, igual no python). Geometrias iguais.
+             -> python reproduz a publicacao oficial; o makefile de hoje nao.
+  Itu _pk0024.01          via, parcel (ogr2ogr .TAB, template igual), block: IGUAL. building: mesmo total (108039), mas
+             15567 feature_id trocados e 12 geometrias diferentes de cada lado. Causa no yaml: sql_view
+             "SELECT row_number() OVER () as gid ..." sem ORDER BY -> numeracao depende da ordem fisica da varredura
+             (nao garantida pelo Postgres); com gids diferentes o min(feature_id) do any_load escolhe outro representante
+             nos grupos de quase duplicados (mesmo kx_ghs9). Bruto shp2pgsql x ogr2ogr: so 3 geometrias diferentes (aneis).
+             -> nao e erro do python; o proprio makefile pode dar resultado diferente em duas execucoes.
+  Recife _pk0010.01       Latin-1: IGUAL.
+  Jundiai _pk0025.01      via, nsvia: IGUAL. building: IGUAL normalizado. geoaddress: mesmo total (105006); sem o
+             feature_id so 5 linhas diferentes (as que guardam feature_id dentro de properties_agg). Causa no yaml:
+             sql_view com row_number() OVER () sem ORDER BY (como Itu). Acentos Latin-1 iguais nos dois.
+  Toledo _pk0079.01       via, nsvia, block: IGUAL. geoaddress (shapefile Multi Point): makefile 0 (59517 descartados:
+             any_load nao aceita MULTIPOINT em geoaddress); python 59251 (explode em POINT: 59524 pontos, 7 registros
+             tinham mais de 1 ponto). CutGeo oficial publicado: 59246 pontos -> a ingestao oficial carregou os pontos;
+             python reproduz a publicacao, o makefile de hoje nao. (Divergencia ja anunciada: -explodecollections.)
+  PuertoMontt _pk0002.01  makefile nao rodou: o preserv-CL nao tem makefile em nenhum pacote (esta no .gitignore) e
+             "make me" precisa de um makefile. valida_pacote.sh agora gera o primeiro com o mesmo comando do alvo me
+             (preserv/src: make generate_makefile country=.. pack_id=.. baseSrcPack=.. baseSrc=.. output=<pacote>/makefile).
+             -> refazer PuertoMontt, CL _pk0004.01 e VillaGiardino depois do lote.
+  VillaGiardino _pk0002.01  makefile gerado pelo bootstrap ficou com dono postgres e modo 600 (quem grava e o servidor);
+             o alvo me faz "sudo chmod 777 $(tmpfile)" -> bootstrap agora faz o mesmo. Refazer.
+  Cusco _pk0001.01        makefile falha no address (xlsx): mesmo defeito do template que GovernadorValadares
+             (.csv x .unix_utf8.csv). python01 falhava por ERRO DO PYTHON: optim.jsonb_mustache_prepare troca as aspas
+             duplas de sql_select/sql_view por U+130C+"9" e o optim.generate_makefile desfaz no fim
+             (replace(..., E'ጌ9', '\"')); o python usava o dicionario sem desfazer. CORRIGIDO em dg_common
+             (_decode_quote). Agora: address 117257, geoaddress 67317, join: 65420 pontos receberam dados do cadastro,
+             cadastro sem chave repetida, 52147 linhas do cadastro sem ponto.
+             -> NAO precisa alterar o yaml do Cusco (o problema era o python, nao o yaml).
+08:35 relancado o lote inteiro (16 pacotes) com as duas correcoes do python (OGR_ORGANIZE_POLYGONS=DEFAULT e aspas)
+      e o bootstrap do makefile para CL/AR.
+08:40 o lote relancado foi parado no 1o pacote: rodar o makefile de novo no ingest21 nao e seguro (layers com
+      p_check_file_id_exist=false carregariam de novo). valida_pacote.sh agora so roda o makefile se o isolabel ainda nao
+      esta no ingest21 (FORCA_MK=1 forca). PortoAlegre na 2a rodada: any_load recusou os 3 ("data ingested before"),
+      ingest21 sem mudanca, python corrigido IGUAL. Relancados os outros 16.
+08:45 yaml CO _pk0006.02 alterado (autorizado): divipola ::text + comentario de uma linha assinado. Original guardado em
+      /dados/carlos/logs/validacao/CO_pk0006.02_make_conf.yaml.orig. Commit so depois de rodar no makefile.
+  2a rodada CaxiasSul: via mudou de numeracao (yaml: row_number() OVER () sem ORDER BY), mesmas 18545 geometrias.
+      compara_norm.sql ganhou md5_conteudo (geometria + propriedades, sem feature_id); valida_pacote.sh diz
+      "IGUAL no conteudo (so a numeracao feature_id muda)" quando so isso difere.
+  2a rodada RioBranco: IGUAL em todos os layers (block 4864 = makefile) com OGR_ORGANIZE_POLYGONS=DEFAULT.
+  2a rodada Itu parcel (ogr2ogr .TAB, comando igual ao template): na 1a rodada IGUAL; na 2a mudou a numeracao e 1 grupo de
+      quase duplicados (Padre Bento 209 x 215, mesmo kx_ghs9) ficou com o outro representante. Causa no any_load oficial:
+      sem 'gid' no sql_select ele numera com row_number() OVER () (feature_id_col) sem ORDER BY. Conteudo igual no resto.
+  2a rodada GovernadorValadares: geometrias iguais em todos os layers; so as propriedades do join (makefile sem cadastro).
+  2a rodada Contagem: IGUAL no conteudo.
+  2a rodada PuertoMontt (makefile por bootstrap): IGUAL (sql_view com $'' expandido igual ao make).
+  2a rodada VillaGiardino (bootstrap): IGUAL no conteudo.
+  CL _pk0004.01 (45 arquivos MANZANA em subpastas R01..R16 no mesmo layer): numeracao diferente porque o python
+      carregava os arquivos em ordem alfabetica e o template na ordem do find ($(find ... -path "*MANZANA*.shp")).
+      CORRIGIDO: find_sources usa o proprio find -path "*<nome>*.<ext>" (mesma ordem e mesmo 1o arquivo = nome do
+      componente). Depois da correcao: mesma numeracao; sobra 1 quadra (-70.903 -33.612, anel auto-intersectante:
+      makefile descarta, ogr2ogr separa e carrega) -> mesma divergencia de Joinville/Caxias.
+      Araucaria refeito com a correcao: IGUAL. Joinville: sem mudanca (parcel = CutGeo oficial; 2 quadras de anel).
+  _pk0001.03 (BR, address): FALHA NOS DOIS, igual. O zip so tem .xls e .ods; o template procura .csv
+      (iconv -f "" -t UTF-8 ... | dos2unix -> "Skipping binary file"); python: "nenhum RELATORIO_DTB_BRASIL_MUNICIPIO.csv".
+      Nada a corrigir sem mudar o yaml/template (decisao do Carlos).
+09:01 Peter ocioso ha 1h27; iniciado CO _pk0006.02 (grande) com o yaml corrigido.
+
+PASSO 4 - PUBLICACAO (python02 --out-root /dados/carlos/cutgeo_test) x CutGeo oficial (sql/compara_cutgeo.py)
+  PortoAlegre: geoaddress IGUAL (14 arq, 150941), via IGUAL (2 arq, 31076). nsvia: mesmos 3 arquivos e 94 feicoes,
+      propriedades iguais; 2 poligonos com alguns vertices deslocados na 6a casa decimal (~0,5 m). A entrada
+      (feature_asis) e igual a do makefile e o procedimento e o mesmo (ingest.ppublicating_geojsons): a diferenca vem
+      da data da publicacao oficial (versao de PostGIS/GEOS), nao do python.
+09:05 lancada a publicacao dos outros 16 pacotes (sql/publica_lista.sh; resumo /dados/carlos/logs/publicacao/resumo.txt).
+  CO _pk0006.02: makefile FALHA antes da particao: o template chama copy_tabular_data(arquivo, tabela{{#charsetcopy}},
+      charset{{/charsetcopy}}{{#delimiter}},delim{{/delimiter}}); sem charsetcopy o '|' cai na posicao do encoding
+      (p_enconding) -> 'argument to option "encoding" must be a valid encoding name'. Defeito do template.
+      python chama copy_tabular_data(arquivo, tabela, 'UTF8', '|') depois do iconv Latin-1 -> passou desta etapa.
+  python02 x template common008_publicating_geojsons: mesmos passos (mkdir -m777, rm *.geojson,
+      CALL ingest.ppublicating_geojsons(layer, isolabel, pasta, buffer_type, 9, 3), fixaPermissoes.sh).
+  CutGeo oficial e de 2023 (ex. Joinville block "Republicacao de dados" 2023-06-15): o yaml mudou depois
+      (Joinville block hoje tem 'yes' AS building no sql_view; o oficial tem propriedades vazias). Comparar com
+      o CutGeo oficial mostra a idade da publicacao, nao o python. Teste certo: publicar tambem o ingest21
+      (ingestao do makefile) com o mesmo CALL em /dados/carlos/cutgeo_test_mk e comparar com o do ingest20.
+  compara_cutgeo.py classifica: IGUAL / EQUIVALENTE (so numeracao em properties_agg) / DIFERENTE (prop_dif, geom_dif).
+  PUBLICACAO makefile (ingest21) x python (ingest20), mesmo CALL oficial, 16 pacotes (09:30-09:52):
+     IGUAL ou EQUIVALENTE em todos os layers, exceto os casos ja explicados na ingestao:
+       Joinville block (+2 aneis) e parcel (makefile de hoje so 3751); Caxias parcel (+2 aneis);
+       Itu building (9 representantes de quase duplicados) e parcel (1 grupo); GovernadorValadares parcel (dados do
+       cadastro, geometrias iguais); Toledo geoaddress (makefile 0 pontos -> o procedimento oficial da
+       "stack depth limit exceeded" num layer vazio); CL _pk0004.01 block (+1 anel).
+     PortoAlegre nsvia IGUAL aqui -> os 2 poligonos diferentes do CutGeo oficial sao da data da publicacao (2023).
+     Ribeirao Preto block/parcel IGUAL aqui -> as diferencas de contagem contra o CutGeo oficial tambem.
+
+PASSO 5 - SCRIPTS BASH (09:55)
+  bash_comum.sh gera_makefile: pacote sem makefile (CL/AR) -> primeiro makefile pelo mesmo comando do alvo me +
+      sudo chmod 777 (igual ao valida_pacote.sh). ingest21 recriado (make ini_ingest; vw06 ok, 37 tipos, 0 feicoes).
+  sql/valida_bash_lista.sh: PG_DB=ingest21 bash bash/bash01_ingest.sh <pacote>, comparado com o resultado do make
+      direto do passo 3 (mk_norm.txt / mk.txt guardados). Resumo: /dados/carlos/logs/validacao/resumo_bash.txt
+  CO _pk0006.02 python01 (ingest20) continua no any_load_loop (desde 09:02, CPU, sem inserir): lentidao ja conhecida
+      de layers com milhoes de pontos; o makefile nem chega nesta etapa.
+  1a tentativa do bash01 (09:57): todos os layers falharam em 1-2 s. Causa: bash_comum.sh usava TERM=${TERM:-xterm},
+      e o ssh sem tty traz TERM=dumb; o "@tput bold" do alvo do layer falha e o make para. CORRIGIDO: export TERM=xterm.
+      ingest21 continuou vazio (falhou antes do any_load). Relancado 10:05.
+  RESULTADO bash01 x make direto (10:05-10:24), 17 pacotes:
+     IGUAL (md5 completo de compara_ingestao.sql) em 16: PortoAlegre, Araucaria, Joinville, CaxiasSul, RibeiraoPreto,
+       RioBranco, Bage, Contagem, GovernadorValadares, Itu, Recife, Jundiai, Toledo, PuertoMontt, CL _pk0004.01,
+       VillaGiardino. (PortoAlegre e Caxias apareceram "DIFERENTE" no resumo so porque o mk_norm.txt guardado era
+       anterior a coluna md5_conteudo; o md5 completo e igual.)
+     Cusco: bash01 carregou geoaddress (67317, md5_geom igual ao python) e o make direto nao, porque "make all_layers"
+       para no primeiro erro (address/xlsx) e o bash01 roda layer por layer e segue. Diferenca de desenho, anunciada.
+     Erros reportados pelo bash01 = erros do oficial: GovernadorValadares cadparcel, Cusco address (xlsx do template).
+     Tempo: bash01 chama "make <layer>" por layer; cada chamada passa por makedirs -> clean_sandbox e extrai de novo
+       (Itu 853 s x 128 s do make all_layers). Melhoria possivel: sem filtro de layer, chamar "make all_layers".

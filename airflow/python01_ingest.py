@@ -46,10 +46,14 @@ Uso:
 import argparse
 import glob
 import os
+import subprocess
 import re
 import shlex
 import shutil
 import sys
+from datetime import datetime, timezone
+import time
+import socket
 from pathlib import Path
 
 import dg_common as dg
@@ -109,12 +113,40 @@ def charset_is_utf8(prep):
 
 def srs_args(pkg, item):
     """-a_srs: srid_proj (string proj) ou EPSG:<srid> resolvido pelo gerador (codec). Nunca -t_srs."""
+    srid = item["prep"].get("srid") or pkg.conf.get("srid")
+    try:
+        n = int(str(srid))
+    except (TypeError, ValueError):
+        n = None
+    if n and n < 900000:                       # codec do layer (ex. 'SHP~Latin1;srid=31984') vence o srid_proj do pacote
+        return ["-a_srs", f"EPSG:{n}"]
     if pkg.srid_proj:
         return ["-a_srs", str(pkg.srid_proj)]
-    srid = item["prep"].get("srid") or pkg.conf.get("srid")
-    if srid:
-        return ["-a_srs", f"EPSG:{srid}"]
+    if n:
+        return ["-a_srs", f"EPSG:{n}"]
     return []
+
+
+ARCHIVE_EXT = (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".tar.gz")
+
+
+def make_vars(pkg, item):
+    """Variaveis do makefile usadas nos yamls: $(tabname), $(srid), $(sandbox); '$$' do make e '$'."""
+    srid = item["prep"].get("srid") or pkg.conf.get("srid") or ""
+    return {"tabname": item["tabname"], "srid": str(srid), "sandbox": str(pkg.sandbox)}
+
+
+def subst_make(text, mvars):
+    """Expande o texto como o make faria no makefile gerado (o yaml e escrito para ele, nao se altera o yaml):
+    $$ -> $ ; $(nome) -> variavel ; $x (um caractere, ex. $' em PuertoMontt) -> variavel inexistente = vazio."""
+    def rep(m):
+        tok = m.group(0)
+        if tok == "$$":
+            return "$"
+        if tok.startswith("$(") or tok.startswith("${"):
+            return mvars.get(tok[2:-1], "")
+        return ""                      # $' $c ... : variavel de um caractere, vazia no make
+    return re.sub(r"\$\$|\$\([^)]*\)|\$\{[^}]*\}|\$.", rep, text)
 
 
 def ogr_pg():
@@ -141,11 +173,23 @@ def extract(pkg, item, dry_run):
         else:
             patterns = [f"*{n}*" for n in (prep.get("orig_filename_array") or [lconf.get("orig_filename")]) if n] or ["*"]
         opts = str(lconf.get("7z_opts") or "").split()
-        dg.run(["7z", *opts, "x", "-y", str(src), *patterns], cwd=str(sb), dry_run=dry_run)
+        # -r: o filtro tambem vale dentro de subpastas do arquivo (CL: R01/MANZANA_*.shp; CO: shp/U_NOMENCLATURA_*.shp)
+        dg.run(["7z", *opts, "x", "-y", "-r", str(src), *patterns], cwd=str(sb), dry_run=dry_run)
+    if lconf.get("orig_subfilename") and not dry_run:
+        # orig_filename e um arquivo compactado dentro do arquivo original: extrai-lo tambem
+        base = str(lconf.get("orig_filename") or "")
+        sub = str(lconf["orig_subfilename"])
+        inner = [f for f in glob.glob(str(sb / "**" / f"*{base}*"), recursive=True)
+                 if f.lower().endswith(ARCHIVE_EXT) and os.path.isfile(f)]
+        # o 7z so entende * e ?; classes como [0-9][0-9]_[A-Z][A-Z] (_pk0001.05) sao resolvidas depois pelo glob
+        inner_filter = [] if "[" in sub else [f"*{sub}*"]
+        for f in inner:
+            dg.run(["7z", "x", "-y", "-r", f, *inner_filter], cwd=str(sb), dry_run=dry_run)
     dg.run(f"chmod -R a+rwx {dg.sh_quote(str(sb))} 2>/dev/null || true", dry_run=dry_run, check=False)
     if lconf.get("after_extract"):
-        LOG.info("after_extract")
-        dg.run(str(lconf["after_extract"]), cwd=str(sb), dry_run=dry_run)
+        ae = lconf["after_extract"]
+        for c in (ae if isinstance(ae, list) else [ae]):
+            dg.run(subst_make(str(c), make_vars(pkg, item)), cwd=str(sb), dry_run=dry_run)
 
 
 def find_sources(pkg, item, dry_run):
@@ -159,9 +203,15 @@ def find_sources(pkg, item, dry_run):
         exact = pkg.sandbox / filename_with_ext(item, n)
         if method in OGR_SHP or lconf.get("orig_subfilename") or item["prep"].get("multiple_files"):
             pat = f"**/*{n}" if n.lower().endswith(f".{ext}") else f"**/*{n}*.{ext}"
+            # mesma busca e MESMA ORDEM do template: find $(sandbox) -path "*<nome>*.<ext>" (a ordem define a numeracao
+            # quando varios arquivos vao para o mesmo layer, e o primeiro da o nome do componente: head -n 1)
+            fpat = f"*{n}" if n.lower().endswith(f".{ext}") else f"*{n}*.{ext}"
+            out = subprocess.run(["find", str(pkg.sandbox), "-path", fpat], capture_output=True, text=True).stdout \
+                if pkg.sandbox.exists() else ""
+            hits = list(dict.fromkeys(h for h in out.splitlines() if h and not is_junk(h)))
         else:
             pat = f"**/{exact.name}" if not (exact.name.endswith(f".{ext}") and n.lower().endswith(f".{ext}")) else f"**/*{n}"
-        hits = sorted({h for h in glob.glob(str(pkg.sandbox / pat), recursive=True) if not is_junk(h)})
+            hits = sorted({h for h in glob.glob(str(pkg.sandbox / pat), recursive=True) if not is_junk(h)})
         if exact.exists() and str(exact) in hits:
             hits = [str(exact)]
         hits = [h for h in hits if (os.path.isdir(h) if method == "gdb2sql" else os.path.isfile(h))]
@@ -182,12 +232,75 @@ def drop_table(conn, item, dry):
     dg.sql(conn, f"DROP {kind} IF EXISTS {item['tabname']} CASCADE", fetch=False, dry_run=dry)
 
 
+def shp_summary(src):
+    """Saida de 'ogrinfo -so' do shapefile ('' se nao for possivel ler)."""
+    try:
+        return subprocess.run(["ogrinfo", "-so", "-al", "-geom=NO", src], capture_output=True, text=True,
+                              errors="replace", timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def shp_geomtype(src, summary=None):
+    """Tipo de geometria do shapefile (linha 'Geometry:' do ogrinfo); '' se nao for possivel ler."""
+    out = shp_summary(src) if summary is None else summary
+    m = re.search(r"^Geometry:\s*(.+)$", out, re.M)
+    return (m.group(1).strip() if m else "")
+
+
+def shp_fields(src, summary=None):
+    """Nomes (minusculos) dos campos do DBF, como ficam apos LAUNDER."""
+    out = shp_summary(src) if summary is None else summary
+    return [m.group(1).lower() for m in re.finditer(r"^(\w+): (?:Integer|Integer64|Real|String|Date|Time|DateTime|Binary)\b", out, re.M)]
+
+
+def fix_fid_column(conn, tab, dry):
+    """Shapefile com campo proprio 'gid' (Joinville, Jundiai): a carga usou FID=ogc_fid; como o shp2pgsql,
+    o campo original vira __gid e a chave sequencial passa a se chamar gid."""
+    if dry:
+        return
+    cols = [r["column_name"] for r in dg.sql(conn, "SELECT column_name FROM information_schema.columns "
+                                                   "WHERE table_name=%s", (tab,)) or []]
+    if "ogc_fid" not in cols:
+        return
+    if "gid" in cols:
+        LOG.info("%s: campo 'gid' do shapefile renomeado para __gid (como shp2pgsql)", tab)
+        dg.sql(conn, f"ALTER TABLE {tab} RENAME COLUMN gid TO __gid", fetch=False)
+    dg.sql(conn, f"ALTER TABLE {tab} RENAME COLUMN ogc_fid TO gid", fetch=False)
+
+
 def load_shp(pkg, item, src, dry, append=False):
-    """shp2pgsql -D [-W charset] -s srid: ogr2ogr com gid, geom, MULTI*, CRS nativo."""
+    """shp2pgsql -D [-W charset] -s srid: ogr2ogr com gid, geom, CRS nativo.
+
+    Equivalencias com shp2pgsql: PRECISION=NO -> DBF 'N 19.11' vira float8 e nao NUMERIC(19,11)
+    (que estoura com 'numeric field overflow'); PROMOTE_TO_MULTI so para linhas/poligonos,
+    pois shp2pgsql mantem POINT e o any_load de geoaddress rejeita MULTIPOINT.
+    """
+    summary = shp_summary(src) if (not dry and os.path.exists(src)) else ""
+    # campo 'gid' no DBF (Joinville: duplicado; Jundiai: Real) colide com FID=gid ('Wrong field type for gid',
+    # 'duplicate key'): carrega com FID=ogc_fid e fix_fid_column() renomeia depois, como faz o shp2pgsql (__gid)
+    fid = "ogc_fid" if "gid" in shp_fields(src, summary) else "gid"
+    if fid != "gid":
+        LOG.info("shapefile tem campo proprio 'gid': chave sequencial carregada como ogc_fid")
     cmd = ["ogr2ogr", "-f", "PostgreSQL", ogr_pg(), src, "-nln", item["tabname"],
            "-append" if append else "-overwrite",
-           "-lco", "GEOMETRY_NAME=geom", "-lco", "FID=gid", "-lco", "LAUNDER=YES", "-lco", "SPATIAL_INDEX=NONE",
-           "-nlt", "PROMOTE_TO_MULTI", "--config", "PG_USE_COPY", "YES", "-skipfailures"]
+           "-lco", "GEOMETRY_NAME=geom", "-lco", f"FID={fid}", "-lco", "LAUNDER=YES", "-lco", "SPATIAL_INDEX=NONE",
+           "-lco", "PRECISION=NO", "--config", "PG_USE_COPY", "YES",
+           # aneis como o shp2pgsql (validado em 2026-11-03: Rio Branco quadras byte a byte igual com DEFAULT;
+           # sem a opcao o driver shapefile do GDAL 3.13 gerou 69 "Nested shells")
+           "--config", "OGR_ORGANIZE_POLYGONS", "DEFAULT"]
+    # sem -skipfailures: ele forca uma transacao por feicao e deixa a carga ~130x mais lenta
+    # (Manaus, 577 mil poligonos: 252 s contra 1,9 s). Erros de geometria param o layer, como no shp2pgsql.
+    gtype = shp_geomtype(src, summary)
+    if "point" in gtype.lower():
+        if "multi" in gtype.lower():
+            # shapefile tipo MultiPoint com um ponto por feicao: any_load so aceita POINT em geoaddress/geopoint
+            LOG.info("shapefile Multi Point (%s): explodindo em POINT", gtype)
+            cmd += ["-explodecollections", "-nlt", "POINT"]   # MultiPoint de 1 ponto vira POINT (gid renumerado)
+        else:
+            LOG.info("shapefile de pontos (%s): sem PROMOTE_TO_MULTI", gtype)
+    else:
+        cmd += ["-nlt", "PROMOTE_TO_MULTI"]
     cmd += srs_args(pkg, item)
     cs = item["prep"].get("charset") or item["conf"].get("charset")
     if cs:
@@ -242,26 +355,50 @@ def load_csv(conn, pkg, item, src, dry):
         conv = os.path.splitext(path)[0] + ".unix_utf8.csv"
         dg.run(f"iconv -f {dg.sh_quote(prep.get('charset'))} -t UTF-8 {dg.sh_quote(path)} | dos2unix > {dg.sh_quote(conv)}", dry_run=dry)
         path = conv
-    elif prep.get("lineending"):
+    elif prep.get("lineending") or has_crlf(path, dry):
         dg.run(["dos2unix", path], dry_run=dry)
     dg.sql(conn, f"DROP FOREIGN TABLE IF EXISTS {tab} CASCADE", fetch=False, dry_run=dry)
     dg.sql(conn, "SELECT ingest.fdw_generate_direct_csv(%s, %s, %s)", (path, tab, delim), dry_run=dry)
     return path
 
 
+def has_crlf(path, dry):
+    """CSV com fim de linha Windows: o cabecalho viraria coluna 'nome\\r' na foreign table."""
+    if dry or not os.path.isfile(path):
+        return False
+    with open(path, "rb") as fh:
+        return b"\r\n" in fh.read(65536)
+
+
+def valid_utf8(path):
+    """True se o arquivo inteiro e UTF-8 valido (iconv, rapido mesmo em centenas de MB)."""
+    return subprocess.run(["iconv", "-f", "UTF-8", "-t", "UTF-8", "-o", "/dev/null", path],
+                          capture_output=True).returncode == 0
+
+
 def load_txt(conn, pkg, item, src, dry):
     prep, lconf, tab = item["prep"], item["conf"], item["tabname"]
     delim = prep.get("delimiter") or lconf.get("delimiter") or ","
     enc = prep.get("charsetcopy") or prep.get("charset") or "UTF8"
+    if not dry and enc.upper().replace("-", "").replace("_", "") in ("UTF8", "SQLASCII") and not valid_utf8(src):
+        # BA _pk0150.01: txt Latin-1 sem charset no yaml. Copiado cru (sql-ascii) entra no banco, mas a publicacao
+        # quebra ('invalid byte sequence for encoding "UTF8": 0xc1' ao gerar o JSON). Converte antes, como o
+        # load_csv faz para charsets declarados; o yaml nao muda.
+        conv = src + ".utf8.txt"
+        LOG.info("%s nao e UTF-8 valido: convertendo de Latin-1 (ISO-8859-1) para UTF-8 antes do COPY", os.path.basename(src))
+        dg.run(f"iconv -f ISO-8859-1 -t UTF-8 {dg.sh_quote(src)} > {dg.sh_quote(conv)}", dry_run=dry)
+        src, enc = conv, "UTF8"
     dg.sql(conn, f"DROP TABLE IF EXISTS {tab} CASCADE", fetch=False, dry_run=dry)
     dg.sql(conn, "SELECT ingest.copy_tabular_data(%s, %s, %s, %s)", (src, tab, enc, delim), dry_run=dry)
 
 
 # ------------------------------------------------------------ ingestao
-def clean_sql_view(text, tabname):
-    """Remove continuacoes de linha '\\' (heranca do makefile) e substitui $(tabname)."""
+def clean_sql_view(text, mvars):
+    """Remove continuacoes de linha '\\' (heranca do makefile) e substitui $(tabname), $(srid), $(sandbox).
+    No makefile o SQL passa por 'psql -c "..."' no bash: \\" e \" sao uma aspa dupla literal (_pk0001.05)."""
     text = re.sub(r"\\\s*\n", "\n", text)
-    return text.replace("$(tabname)", tabname)
+    text = text.replace('\\\\"', '"').replace('\\"', '"')
+    return subst_make(text, mvars)
 
 
 def friendly_view(pkg, item):
@@ -290,8 +427,33 @@ def reset_layer(conn, item, dry_run):
         dg.sql(conn, "DELETE FROM ingest.donated_packcomponent WHERE id = ANY(%s)", (ids,), fetch=False)
 
 
+NESTLOOP_SMALL = int(os.environ.get("DG_INGEST_NESTLOOP_SMALL", "500000"))
+
+
+def tune_planner(conn, dry):
+    """Antes de cada any_load: estatistica atual de ingest.feature_asis e nested loop so quando a tabela e grande.
+
+    Banco recem-criado: a estatistica diz 'poucas linhas', o planejador estima 1 linha e a deduplicacao vira
+    Nested Loop entre os CTEs de duplicados, quadratico (RN _pk0149.01: 325 s num banco cheio, > 20 min num novo).
+    Banco cheio: sem nested loop as buscas por (file_id, kx_ghs9) deixam o indice e viram varreduras da tabela
+    inteira (RJ via: 414 s com nested loop, > 30 min sem). Logo: ANALYZE sempre; enable_nestloop = off so
+    enquanto feature_asis tiver menos de DG_INGEST_NESTLOOP_SMALL linhas (default 500000; 0 desliga o ajuste)."""
+    if dry or NESTLOOP_SMALL <= 0:
+        return
+    st = dg.sql_one(conn, "SELECT c.reltuples::bigint AS n, s.n_mod_since_analyze AS mod FROM pg_class c "
+                          "JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE c.oid = 'ingest.feature_asis'::regclass") or {}
+    # ANALYZE (~0,7 s em 9 GB) so quando mudou o bastante desde o ultimo: _pk0001.04 chama any_load 5570 vezes
+    if (st.get("mod") or 0) > max(50000, 0.05 * (st.get("n") or 0)):
+        dg.sql(conn, "ANALYZE ingest.feature_asis", fetch=False)
+    row = dg.sql_one(conn, "SELECT reltuples::bigint AS n FROM pg_class WHERE oid = 'ingest.feature_asis'::regclass") or {}
+    small = (row.get("n") or 0) < NESTLOOP_SMALL
+    dg.sql(conn, f"SET enable_nestloop = {'off' if small else 'on'}", fetch=False)
+    LOG.info("planejador: feature_asis ~%s linhas -> enable_nestloop = %s", row.get("n"), "off" if small else "on")
+
+
 def any_load(conn, item, fileref, target, tabcols, is_first, dry):
     prep, lconf = item["prep"], item["conf"]
+    tune_planner(conn, dry)
     id_profile = int(prep.get("id_profile_params") or lconf.get("id_profile_params") or (1 if item["name"] == "geoaddress" else 5))
     buffer_type = int(prep.get("buffer_type") or lconf.get("buffer_type") or 1)
     args = (item["method"], fileref, item["layername"], target, item["packvers_id"], item["file"]["file"],
@@ -315,8 +477,12 @@ def ingest_layer(conn, pkg, item, args):
         return {"layer": item["layername"], "status": "unsupported",
                 "detail": "osm2sql: fluxo OpenStreetMap (osm2pgsql + ingest.osm_load)" if method == "osm2sql" else f"method {method}"}
 
+    perf = {"s_extract": 0.0, "s_load": 0.0, "s_anyload": 0.0, "bytes": 0}
+    t0 = time.time()
     extract(pkg, item, dry)
     sources = find_sources(pkg, item, dry)
+    perf["s_extract"] = round(time.time() - t0, 1)
+    perf["bytes"] = sum(source_bytes(s) for s in sources) if not dry else 0
     if args.reset:
         reset_layer(conn, item, dry)
 
@@ -330,14 +496,26 @@ def ingest_layer(conn, pkg, item, args):
     if method == "shp2sqlparalell":
         units = [(sources, sources[0], True)]                    # tudo numa tabela, um any_load
     else:
-        units = [([s], s, i == 0) for i, s in enumerate(sources)]
+        # Igual ao template common003_shp2pgsql.mustache: cada arquivo e carregado na mesma tabela e o any_load
+        # recebe SEMPRE o primeiro arquivo como fileref ($(find ... | head -n 1)), entao todos os arquivos do layer
+        # viram UM componente (um file_id). p_check_file_id_exist: {{isFirst}} na lista orig_filename;
+        # 'false' fixo no caminho orig_subfilename.
+        sub = bool(lconf.get("orig_subfilename"))
+        units = [([s], sources[0], (False if sub else i == 0)) for i, s in enumerate(sources)]
 
-    for srcs, fileref, is_first in units:
+    # sql_select pode ser uma lista por arquivo quando orig_filename e lista (Araucaria, Cali): [[cols arq1],[cols arq2]]
+    nested = bool(sql_select) and isinstance(sql_select[0], (list, tuple))
+    mv = make_vars(pkg, item)
+    for k, (srcs, fileref, is_first) in enumerate(units):
+        cols_u = list(sql_select[min(k, len(sql_select) - 1)]) if nested else sql_select
+        cols_u = [subst_make(str(c), mv) for c in cols_u]
         dg.sql(conn, f"DROP VIEW IF EXISTS {view_nice}", fetch=False, dry_run=dry)
         dg.sql(conn, f"DROP VIEW IF EXISTS {view_tech}", fetch=False, dry_run=dry)
+        t0 = time.time()
         if method in OGR_SHP:
             for i, s in enumerate(srcs):
                 load_shp(pkg, item, s, dry, append=(i > 0))
+            fix_fid_column(conn, tab, dry)
         elif method in OGR_OTHER:
             load_ogr(pkg, item, srcs[0], dry)
             if method == "gdb2sql":  # any_load faz pg_stat_file no fileref: gdb e diretorio, usa arquivo dummy (como o template)
@@ -349,6 +527,7 @@ def ingest_layer(conn, pkg, item, args):
             fileref = load_csv(conn, pkg, item, srcs[0], dry)
         elif method == "txt2sql":
             load_txt(conn, pkg, item, srcs[0], dry)
+        perf["s_load"] += round(time.time() - t0, 1)
 
         columns, srid, gtype = table_info(conn, tab, dry)
         LOG.info("%s: srid=%s tipo=%s colunas=%s", tab, srid, gtype, ", ".join(columns))
@@ -359,25 +538,83 @@ def ingest_layer(conn, pkg, item, args):
         target = tab
         if sql_view:
             target = view_tech
-            dg.sql(conn, f"CREATE VIEW {view_tech} AS {clean_sql_view(sql_view, tab)}", fetch=False, dry_run=dry)
+            dg.sql(conn, f"CREATE VIEW {view_tech} AS {clean_sql_view(sql_view, make_vars(pkg, item))}", fetch=False, dry_run=dry)
         dg.sql(conn, f"CREATE VIEW {view_nice} AS SELECT * FROM {target}", fetch=False, dry_run=dry)
         n = dg.sql_one(conn, f"SELECT count(*) AS n FROM {view_nice}", dry_run=dry) or {}
         LOG.info("%s: %s linhas", view_nice, n.get("n", "?"))
         if args.stage == "load":
             continue
-        msgs.append(any_load(conn, item, fileref, target, [] if sql_view else sql_select, is_first, dry))
+        t0 = time.time()
+        msgs.append(any_load(conn, item, fileref, target, [] if sql_view else cols_u, is_first, dry))
+        perf["s_anyload"] += round(time.time() - t0, 1)
+    LOG.info("tempos %s: extracao %ss, carga %ss, any_load %ss, fonte %.1f MB", item["layername"],
+             perf["s_extract"], perf["s_load"], perf["s_anyload"], perf["bytes"] / 1e6)
 
     if args.stage == "load":
         return {"layer": item["layername"], "status": "loaded", "sources": sources, "objects": objects, "columns": columns,
-                "detail": f"so carga: testar com SELECT * FROM {view_nice} LIMIT 10"}
-    if len(units) > 1:
+                "perf": perf, "detail": f"so carga: testar com SELECT * FROM {view_nice} LIMIT 10"}
+    # template: any_load_assign apos a carga no caminho orig_subfilename e quando orig_filename e lista
+    if lconf.get("orig_subfilename") or prep.get("orig_filename_array_first") or len(units) > 1:
         dg.sql(conn, "SELECT ingest.any_load_assign(%s, %s, %s::bigint)", (sources[0], item["layername"], item["packvers_id"]), dry_run=dry)
     if args.drop_tables:
         dg.sql(conn, f"DROP VIEW IF EXISTS {view_nice}", fetch=False, dry_run=dry)
         dg.sql(conn, f"DROP VIEW IF EXISTS {view_tech}", fetch=False, dry_run=dry)
         drop_table(conn, item, dry)
         objects = {}
-    return {"layer": item["layername"], "status": "ok", "sources": sources, "any_load": msgs, "objects": objects, "columns": columns}
+    return {"layer": item["layername"], "status": "ok", "sources": sources, "any_load": msgs, "objects": objects,
+            "columns": columns, "perf": perf}
+
+
+def source_bytes(path):
+    """Bytes da fonte: arquivo, ou pasta (gdb) somada; shapefile soma .shp+.dbf+.shx."""
+    try:
+        if os.path.isdir(path):
+            return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(path) for f in fs)
+        if path.lower().endswith(".shp"):
+            base = path[:-4]
+            return sum(os.path.getsize(base + e) for e in (".shp", ".dbf", ".shx") if os.path.exists(base + e))
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def perf_rows(pkg, results, by_ft):
+    """Linhas de desempenho por layer (relatorio + CSV acumulado DG_METRICS)."""
+    rows = []
+    for r in results:
+        pf = r.get("perf")
+        if not pf:
+            continue
+        row = by_ft.get(r["layer"]) or {}
+        n_orig, n_ok = row.get("n_original") or 0, row.get("n_feature_asis") or 0
+        tot = pf["s_extract"] + pf["s_load"] + pf["s_anyload"]
+        rows.append({"layer": r["layer"], "status": r["status"], "mb": round(pf["bytes"] / 1e6, 1),
+                     "n_original": n_orig, "n_feature_asis": n_ok,
+                     "s_extract": pf["s_extract"], "s_load": pf["s_load"], "s_anyload": pf["s_anyload"], "s_total": round(tot, 1),
+                     "feat_s_load": int(n_orig / pf["s_load"]) if pf["s_load"] and n_orig else None,
+                     "feat_s_anyload": int(n_orig / pf["s_anyload"]) if pf["s_anyload"] and n_orig else None,
+                     "mb_s_total": round(pf["bytes"] / 1e6 / tot, 2) if tot else None})
+    return rows
+
+
+PERF_COLS = ["layer", "status", "mb", "n_original", "n_feature_asis", "s_extract", "s_load", "s_anyload", "s_total",
+             "feat_s_load", "feat_s_anyload", "mb_s_total"]
+
+
+def save_metrics(pkg, rows, args):
+    """Acrescenta as linhas ao CSV acumulado (DG_METRICS, default <pg_io>/metrics/ingest_metrics.csv)."""
+    path = os.environ.get("DG_METRICS") or os.path.join(dg.CFG["pg_io"], "metrics", "ingest_metrics.csv")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new = not os.path.exists(path)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(path, "a", encoding="utf-8") as fh:
+        if new:
+            fh.write(",".join(["quando", "pg_db", "isolabel_ext", "pack", "host"] + PERF_COLS) + "\n")
+        for r in rows:
+            fh.write(",".join(str(x if x is not None else "") for x in
+                              [stamp, args.pg_db, pkg.isolabel_ext, f"_pk{pkg.pack_number}", socket.gethostname()]
+                              + [r[c] for c in PERF_COLS]) + "\n")
+    return path
 
 
 # ------------------------------------------------------------ joins
@@ -412,12 +649,20 @@ def run_joins(conn, pkg, args, wanted=None):
 
 
 # ------------------------------------------------------------ main
-def layer_line(r):
-    o = r.get("objects") or {}
-    objs = ", ".join(f"{k}={v}" for k, v in o.items() if v)
-    line = f"- {r['layer']}: {r['status']} {r.get('detail', '')}"
+def layer_line(r, by_ft=None):
+    """Linha do relatorio: primeiro o que um humano confere (layer, view com nome da cidade, contagens);
+    os nomes tecnicos com codigo do pacote (tabela pk..., view vw<N>_pk...) vao numa linha separada."""
+    o = dict(r.get("objects") or {})
+    nice = o.pop("view_analista", None)
+    v = (by_ft or {}).get(r["layer"]) or {}
+    line = f"- {r['layer'].split('_')[0]}: {r['status']} {r.get('detail', '')}".rstrip()
+    if v.get("n_original") is not None:
+        line += f" | aceitas {v.get('n_feature_asis') or 0} de {v.get('n_original')}"
+    if nice:
+        line += f"\n    conferir: SELECT * FROM {nice}"
+    objs = ", ".join(f"{k}={val}" for k, val in o.items() if val)
     if objs:
-        line += f"\n    analise: {objs}"
+        line += f"\n    tecnico: {objs}"
     if r.get("columns"):
         line += f"\n    colunas: {', '.join(r['columns'][:40])}"
     if r.get("retry"):
@@ -469,12 +714,30 @@ def main():
 
     rows = [] if args.dry_run else dg.report_rows(conn, pack_id=pkg.pack_id)
     cols = ["ftname", "file_id", "proc_step", "n_original", "n_feature_asis", "n_discarded", "pct_discarded",
-            "duplicate", "nointersects", "invalid", "size", "size_unit", "bbox_km2"]
+            "duplicate", "nointersects", "invalid", "invalid_type", "size", "size_unit", "bbox_km2"]
+    # layer "ok" para o any_load mas sem nenhuma feicao aceita = erro de dados (ex.: tipo de geometria errado)
+    if args.stage == "all":
+        by_ft = {r["ftname"]: r for r in rows}
+        for r in results:
+            row = by_ft.get(r["layer"])
+            if pkg.is_cad(r["layer"].split("_")[0]):
+                continue                      # cadastral_asis, sem geometria: feature_asis fica vazio mesmo
+            if r["status"] == "ok" and row and (row.get("n_original") or 0) > 0 and not (row.get("n_feature_asis") or 0):
+                reasons = {k: row.get(k) for k in ("duplicate", "nointersects", "invalid", "invalid_type", "empty", "null", "small")
+                           if row.get(k)}
+                r["status"] = "error"
+                r["detail"] = f"nenhuma feicao aceita: {row.get('n_discarded')} de {row.get('n_original')} descartadas {reasons}"
+                r["retry"] = f"python01_ingest.py {pkg.dir} --pg-db {args.pg_db} --layer {r['layer'].split('_')[0]}"
+                failed.append(r["layer"])
     status = "FALHOU" if failed else "OK"
+    perf = perf_rows(pkg, results, {r["ftname"]: r for r in rows})
+    metrics_path = save_metrics(pkg, perf, args) if (perf and not args.dry_run) else None
     text = (
         f"python01_ingest {status} | {pkg} | banco {args.pg_db}\n"
         f"pasta: {pkg.dir}\n\n"
-        + "\n".join(layer_line(r) for r in results)
+        + "\n".join(layer_line(r, {x["ftname"]: x for x in rows}) for r in results)
+        + ("\n\nDesempenho (segundos; feat_s = feicoes originais por segundo):\n" + dg.fmt_table(perf, PERF_COLS)
+           + (f"\nacumulado em: {metrics_path}" if metrics_path else "") if perf else "")
         + ("\n\nJoins:\n" + "\n".join(f"- {r['join']}: {r['status']} {r.get('detail', '')}" for r in joins) if joins else "")
         + "\n\nValidacao (ingest.vw06ingest_report):\n" + dg.fmt_table(rows, cols)
         + f"\n\nSandbox mantido em {pkg.sandbox}. Objetos de analise ficam no banco {args.pg_db} ate a proxima execucao (ou --drop-tables)."
@@ -483,7 +746,8 @@ def main():
            else "\n\nProximo passo: revisar e, se aprovado, rodar python02_publish.py na mesma pasta.\n")
     )
     dg.finish("python01_ingest_" + pkg.isolabel_ext, f"[preserv] ingestao {status}: {pkg.isolabel_ext} _pk{pkg.pack_number}",
-              text, {"package": str(pkg), "pg_db": args.pg_db, "results": results, "joins": joins, "report": rows}, args)
+              text, {"package": str(pkg), "pg_db": args.pg_db, "results": results, "joins": joins, "report": rows,
+                     "perf": perf}, args)
     sys.exit(1 if failed else 0)
 
 

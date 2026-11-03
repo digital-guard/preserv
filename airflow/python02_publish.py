@@ -12,7 +12,7 @@ Equivale ao target `make all_publications pg_db=<ingest>` do makefile:
   --git-commit      faz `git add` + `git commit` no repositorio CutGeo (se for um clone git);
   --git-push        tambem faz push.
   --out-root DIR    publica em DIR/<repo>/data/... em vez de /var/gits/_dg (teste sem tocar
-                    no CutGeo real; DIR precisa ser visivel pelo servidor Postgres, ex. /tmp/pg_io/cutgeo_test).
+                    no CutGeo real; DIR precisa ser visivel pelo servidor Postgres, ex. /dados/carlos/cutgeo_test).
   --threshold-sum N com --layer: equivale a `make change_parameters_<layer> threshold_sum=N`
                     (grava hcode_distribution_parameters.p_threshold_sum no lineage e republica).
   --filtered        depois de publicar, gera e sobe para a nuvem os "filtrados" (shapefile/csv)
@@ -67,13 +67,17 @@ def publish_layer(conn, pkg, item, args):
     folder = cutgeo_base(pkg, args) / name
     buffer_type = item["conf"].get("buffer_type", 1)
     LOG.info("==== publicando %s / %s -> %s", pkg.isolabel_ext, name, folder)
-    comp = dg.sql_one(
+    comps = dg.sql(
         conn,
-        "SELECT id, proc_step FROM ingest.vw03full_layer_file WHERE isolabel_ext=%s AND ftname=%s",
-        (pkg.isolabel_ext, item["layername"]), dry_run=dry,
-    )
+        "SELECT id, proc_step, ft_info->>'class_ftname' AS classe FROM ingest.vw03full_layer_file "
+        "WHERE isolabel_ext=%s AND ftname=%s AND pack_id=%s ORDER BY id",
+        (pkg.isolabel_ext, item["layername"], pkg.pack_id), dry_run=dry,
+    ) or []
+    comp = comps[0] if comps else None
     if not dry and not comp:
         return {"layer": name, "status": "skipped", "detail": "layer nao ingerido em ingest.donated_packcomponent"}
+    if (comp or {}).get("classe") == "geopoint":
+        return {"layer": name, "status": "skipped", "detail": "NAO SUPORTADO: feature_asis_export nao trata a classe geopoint"}
     if args.threshold_sum is not None:
         LOG.info("change_parameters: p_threshold_sum=%s no lineage do componente %s", args.threshold_sum, (comp or {}).get("id"))
         dg.sql(conn,
@@ -128,7 +132,7 @@ def main():
     ap.add_argument("--pretty-opt", default=3, type=int)
     ap.add_argument("--git-commit", action="store_true")
     ap.add_argument("--git-push", action="store_true")
-    ap.add_argument("--out-root", default=None, help="raiz alternativa de saida (teste), ex. /tmp/pg_io/cutgeo_test")
+    ap.add_argument("--out-root", default=None, help="raiz alternativa de saida (teste), ex. /dados/carlos/cutgeo_test")
     ap.add_argument("--threshold-sum", type=int, default=None, help="com --layer: p_threshold_sum para hcode_distribution_parameters (change_parameters)")
     ap.add_argument("--filtered", action="store_true", help="gerar e subir os filtrados (shapefile/csv) apos publicar (all_filtered)")
     args = ap.parse_args()
@@ -138,6 +142,12 @@ def main():
     dg.apply_args(args)
 
     conn = dg.connect(args.pg_db)
+    if os.environ.get("DG_PUBLISH_NO_NESTLOOP", "1") != "0":
+        # As tabelas de rascunho de ppublicating_geojsons (hcode.distribution_reduce, publicating_geojsons_p3exprefix_aux,
+        # p2distrib) sao esvaziadas e recarregadas a cada layer; quando o autovacuum as analisa vazias (reltuples=0)
+        # o planejador estima 1 linha e usa Nested Loop sobre centenas de milhares de linhas: Goiania parcel passou
+        # de 82 s para > 1 h no lote de 2026-11-01. Sem nested loop o planejador usa hash join e o tempo fica estavel.
+        dg.sql(conn, "SET enable_nestloop = off", fetch=False, dry_run=args.dry_run)
     pkg = dg.Package(args.pack_dir, conn)
     dest = cutgeo_base(pkg, args)
     LOG.info("pacote: %s | destino %s%s", pkg, dest, " (TESTE, --out-root)" if args.out_root else "")
@@ -148,6 +158,9 @@ def main():
         if wanted and item["name"] not in wanted:
             continue
         if item["method"] == "none":
+            continue
+        if item["method"] == "osm2sql":
+            results.append({"layer": item["name"], "status": "skipped", "detail": "osm2sql: fluxo OpenStreetMap, nao publicado aqui"})
             continue
         if pkg.is_cad(item["name"]):
             LOG.info("layer cadastral %s nao e publicado (sem geometria)", item["name"])

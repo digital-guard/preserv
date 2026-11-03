@@ -16,11 +16,16 @@ Configuracao por variaveis de ambiente (todas com default):
   DG_PG_IO         /tmp/pg_io
   DG_GITS          /var/gits/_dg
   DG_DL_URL        https://dl.digital-guard.org
+  DG_PG_WORK_MEM   256MB  (work_mem da sessao de ingestao; any_load ordena/agrupa ~1M linhas e,
+                          com os 4MB default do container, derrama para disco em arquivos temporarios)
+  DG_PG_MAINT_MEM  512MB  (maintenance_work_mem: criacao de indices)
+  DG_PG_SQL_TIMEOUT 0     (statement_timeout em segundos; 0 = sem limite. O lote usa 3600.)
   DG_SMTP_HOST / DG_SMTP_PORT / DG_SMTP_USER / DG_SMTP_PASS / DG_SMTP_FROM
   DG_MAIL_TO       destinatarios separados por virgula
 """
 import json
 import logging
+import argparse
 import os
 import re
 import shlex
@@ -46,6 +51,14 @@ CFG = {
     "pg_io": os.environ.get("DG_PG_IO", "/tmp/pg_io"),
     "gits": os.environ.get("DG_GITS", "/var/gits/_dg"),
     "dl_url": os.environ.get("DG_DL_URL", "https://dl.digital-guard.org"),
+    "work_mem": os.environ.get("DG_PG_WORK_MEM", "256MB"),
+    "maint_mem": os.environ.get("DG_PG_MAINT_MEM", "512MB"),
+    # statement_timeout da sessao, em segundos (0 = sem limite). Um any_load que nao termina
+    # (ex.: deduplicacao de ~1M poligonos) vira erro do layer e o lote segue para o proximo.
+    "sql_timeout": int(os.environ.get("DG_PG_SQL_TIMEOUT", "0") or 0),
+    # auto_explain por sessao: SQL (inclusive os internos de any_load/ppublicating) que passar de N s tem o plano
+    # gravado no log do Postgres (docker logs pg_felipe_16); 0 desliga
+    "autoexplain": int(os.environ.get("DG_PG_AUTOEXPLAIN", "60") or 0),
 }
 
 
@@ -74,7 +87,7 @@ def run(cmd, cwd=None, dry_run=False, check=True, env=None, input_text=None):
     if env:
         full_env.update(env)
     res = subprocess.run(
-        cmd, cwd=cwd, shell=shell, text=True, capture_output=True,
+        cmd, cwd=cwd, shell=shell, text=True, errors="replace", capture_output=True,
         env=full_env, input=input_text,
     )
     if res.stdout.strip():
@@ -91,8 +104,26 @@ def connect(dbname=None, uri=None):
     """Conexao psycopg2 com autocommit, capturando NOTICEs em conn.notices."""
     uri = uri or CFG["pg_uri"]
     dbname = dbname or CFG["pg_db"]
-    conn = psycopg2.connect(f"{uri}/{dbname}")
+    conn = psycopg2.connect(f"{uri}/{dbname}", application_name=CFG.get("app_name") or "dg_airflow")
     conn.autocommit = True
+    # memoria de sessao: o container Postgres roda com work_mem=4MB; any_load/ppublicating fazem
+    # sorts e hash aggregates em centenas de milhares de linhas e derramavam para disco (temp files)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET work_mem = %s; SET maintenance_work_mem = %s", (CFG["work_mem"], CFG["maint_mem"]))
+            if CFG["sql_timeout"] > 0:
+                cur.execute("SET statement_timeout = %s", (f"{int(CFG['sql_timeout'])}s",))
+    except Exception as e:  # noqa: BLE001
+        LOG.warning("nao foi possivel ajustar work_mem/statement_timeout: %s", e)
+    if CFG["autoexplain"] > 0:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("LOAD 'auto_explain'")
+                cur.execute("SET auto_explain.log_min_duration = %s", (f"{int(CFG['autoexplain'])}s",))
+                cur.execute("SET auto_explain.log_nested_statements = on; SET auto_explain.log_analyze = on; "
+                            "SET auto_explain.log_timing = off; SET auto_explain.log_buffers = off")
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("auto_explain indisponivel (DG_PG_AUTOEXPLAIN=0 desliga): %s", e)
     return conn
 
 
@@ -122,6 +153,19 @@ def sql_one(conn, query, params=None, dry_run=False):
 
 
 # ---------------------------------------------------------------- make_conf
+QUOTE_PLACEHOLDER = "ጌ9"   # usado por optim.jsonb_mustache_prepare no lugar de " (sql_select, sql_view)
+
+
+def _decode_quote(v):
+    """Desfaz o placeholder de aspas do jsonb_mustache_prepare em todo o dicionario (strings, listas, dicts)."""
+    if isinstance(v, str):
+        return v.replace("\\" + QUOTE_PLACEHOLDER, '"').replace(QUOTE_PLACEHOLDER, '"')
+    if isinstance(v, list):
+        return [_decode_quote(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _decode_quote(x) for k, x in v.items()}
+    return v
+
 class Package:
     """Pacote _pkNNNN.NN: make_conf.yaml + metadados do datalake + dicionario preparado
     por optim.jsonb_mustache_prepare (o mesmo que alimenta os templates mustache do makefile).
@@ -194,7 +238,9 @@ class Package:
         row = sql_one(conn_dl,
                       "SELECT optim.jsonb_mustache_prepare(yaml_to_jsonb(pg_read_file(%s)) || yamlfile_to_jsonb(%s)) AS d",
                       (str(self.yaml_path), first))
-        self.prep = (row or {}).get("d") or {}
+        # jsonb_mustache_prepare troca aspas duplas de sql_select/sql_view por U+130C+'9'; o optim.generate_makefile
+        # desfaz no fim (replace(..., E'ጌ9', '\"'), que o shell le como "). Aqui nao ha shell: volta para ".
+        self.prep = _decode_quote((row or {}).get("d") or {})
         if not self.prep:
             LOG.warning("optim.jsonb_mustache_prepare nao devolveu dicionario para %s (cadastro incompleto no datalake?); "
                         "usando so o make_conf.yaml", self.dir)
@@ -358,6 +404,14 @@ def send_mail(subject, body, to=None, dry_run=False):
     return True
 
 
+
+class _AppendCsv(argparse.Action):
+    """--layer a --layer b  ou  --layers a,b  acumulam em uma unica lista separada por virgula."""
+
+    def __call__(self, parser, ns, value, option_string=None):
+        cur = getattr(ns, self.dest, "") or ""
+        setattr(ns, self.dest, ",".join(x for x in (cur, str(value)) if x))
+
 def common_args(parser):
     parser.add_argument("pack_dir", help="pasta do pacote, ex. /var/gits/_dg/preserv-BR/data/RS/PortoAlegre/_pk0018.01")
     parser.add_argument("--pg-uri", default=CFG["pg_uri"],
@@ -366,8 +420,13 @@ def common_args(parser):
                         help="banco de ingestao, ex. ingest20 (obrigatorio; ou env DG_PG_DB)")
     parser.add_argument("--pg-datalake", default=CFG["pg_datalake"],
                         help=f"banco do datalake (schema optim: metadados e gerador), default {CFG['pg_datalake']} (env DG_PG_DATALAKE)")
-    parser.add_argument("--layers", default="", help="lista de layers separada por virgula (default: todos)")
-    parser.add_argument("--layer", dest="layers", help="um layer so (alias de --layers)")
+    parser.add_argument("--layers", default="", action=_AppendCsv, help="lista de layers separada por virgula (default: todos)")
+    parser.add_argument("--layer", dest="layers", action=_AppendCsv, help="um layer (pode repetir: --layer via --layer nsvia)")
+    parser.add_argument("--sql-timeout", type=int, default=None, metavar="SEG",
+                        help="statement_timeout da sessao em segundos (default DG_PG_SQL_TIMEOUT ou sem limite); "
+                             "um comando SQL que estoura vira erro do layer, sem travar o lote")
+    parser.add_argument("--app-name", default=None, metavar="NOME",
+                        help="application_name das sessoes Postgres (o lote usa para cancelar SQL orfao apos timeout)")
     parser.add_argument("--dry-run", action="store_true", help="so mostra comandos e SQL")
     parser.add_argument("--mail-to", default=None, help="destinatarios do relatorio (default DG_MAIL_TO)")
     parser.add_argument("--no-mail", action="store_true")
@@ -381,7 +440,11 @@ def apply_args(args):
     CFG["pg_db"] = args.pg_db
     if getattr(args, "pg_datalake", None):
         CFG["pg_datalake"] = args.pg_datalake
-    LOG.info("postgres: %s | ingest=%s | datalake=%s", CFG["pg_uri"], CFG["pg_db"], CFG["pg_datalake"])
+    if getattr(args, "sql_timeout", None) is not None:
+        CFG["sql_timeout"] = int(args.sql_timeout)
+    CFG["app_name"] = getattr(args, "app_name", None) or f"dg_{os.path.splitext(os.path.basename(sys.argv[0]))[0]}"
+    LOG.info("postgres: %s | ingest=%s | datalake=%s | statement_timeout=%s", CFG["pg_uri"], CFG["pg_db"],
+             CFG["pg_datalake"], f"{CFG['sql_timeout']}s" if CFG["sql_timeout"] else "sem limite")
 
 
 def finish(name, subject, text, payload, args):
