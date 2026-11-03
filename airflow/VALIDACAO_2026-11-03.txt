@@ -237,7 +237,7 @@ CO _pk0006.02 - python01 (09:02-13:07 UTC, rc=0, 14742 s)
 CO _pk0006.02 - python01, 2a rodada, com false (13:46-23:34 UTC): INTERROMPIDA, nao terminou
   Causa: as 23:34:45 UTC o container pg_felipe_16 foi parado e recriado (docker compose, imagem felipe-postgres:latest
   gerada as 23:33:04; Dockerfile alterado as 23:31:54; postgresql-16-fwa-br_2.1.1 na pasta as 23:25:57). Nao foi crash
-  nem falta de memoria (oom=false; "database system was shut down"). Autoria ainda nao confirmada.
+  nem falta de memoria (oom=false; "database system was shut down"). Feito em sessao interativa da conta carlos (pts/1, aberta as 23:06; psql la as 23:35:05), para instalar fwa-br/fwa-cm 2.1.1; nenhuma extensao fwa no ingest20.
   Estado no ingest20: componente 1384, 12.269.579 de 22.822.941 linhas lidas, 8.613.772 aceitas, 3.655.806 descartadas
   (3.655.786 duplicados, 20 fora da jurisdicao); 676 valores de divipola nas aceitas, de 1123. proc_step=2.
   Confirmado ate aqui: com false as particoes seguintes carregam, sem "data ingested before" e sem erro int = text.
