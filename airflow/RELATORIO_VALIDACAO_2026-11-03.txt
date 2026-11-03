@@ -1,0 +1,123 @@
+RELATORIO - VALIDACAO DO PYTHON CONTRA O CODIGO OFICIAL (pk21, 2026-11-03)
+==========================================================================
+Detalhes, comandos e horarios: VALIDACAO_2026-11-03.txt. Logs: /dados/carlos/logs/validacao/<pacote>/.
+
+Como foi feito
+  ingest20 e ingest21 apagados e recriados por "make ini_ingest" (05:09; Peter ocioso desde 04:33).
+  Ingestao: makefile oficial (make me; make all_layers [all_joins]) em ingest21, python01 em ingest20, mesmo pacote;
+  comparacao por layer com md5 de geometria e propriedades (sql/compara_ingestao.sql, sql/compara_norm.sql).
+  Publicacao: python02 --out-root /dados/carlos/cutgeo_test (ingest20) e /dados/carlos/cutgeo_test_mk (ingest21),
+  mesmo CALL ingest.ppublicating_geojsons do template; o makefile nao publicou (escreveria no CutGeo oficial).
+  Bash: ingest21 recriado, bash01 nos mesmos pacotes, comparado com o make direto.
+
+Legenda
+  IGUAL        md5 identico
+  EQUIVALENTE  mesmo conteudo; so muda a numeracao feature_id ou a ordem dentro de properties_agg, que o proprio
+               codigo oficial nao fixa (row_number() OVER () sem ORDER BY no yaml/any_load; jsonb_agg sem ORDER BY)
+  DIFERENTE    com o motivo
+
+PACOTE / LAYER                         INGESTAO makefile x python        MOTIVO
+------------------------------------------------------------------------------------------------------------------
+BR RS PortoAlegre _pk0018.01
+   via, nsvia, geoaddress              IGUAL
+BR PR Araucaria _pk0061.01
+   via, nsvia (varios arquivos)        IGUAL
+BR SC Joinville _pk0035.01
+   via                                 EQUIVALENTE
+   block                               DIFERENTE: python +2          quadras 3619 e 4738 com anel auto-intersectante no
+                                                                     arquivo: shp2pgsql deixa invalido (descartado),
+                                                                     ogr2ogr separa e carrega
+   parcel                              DIFERENTE: mk 3751, py 144323 o shp2pgsql de hoje renomeia _logradour para
+                                                                     ___logradour e o sql_select do yaml falha no
+                                                                     lotes2020_uso. CutGeo oficial tem 144323 = python
+BR RS CaxiasSul _pk0069.01
+   via, block, nsvia, cadparcel, join  IGUAL / EQUIVALENTE
+   parcel                              DIFERENTE: python +2          lotes 12185 e 70242 ("hole outside shell" / anel):
+                                                                     mesmo caso de Joinville
+BR SP RibeiraoPreto _pk0052.01
+   todos + cadastro + join             IGUAL
+BR AC RioBranco _pk0042.01
+   todos                               IGUAL                         (depois da correcao OGR_ORGANIZE_POLYGONS=DEFAULT)
+BR RS Bage _pk0082.01 (geojson)        IGUAL
+BR MG Contagem _pk0009.01 (gdb)        IGUAL / EQUIVALENTE
+BR MG GovernadorValadares _pk0039.01
+   via, block, nsvia                   IGUAL / EQUIVALENTE
+   cadparcel (xlsx) + join parcel      DIFERENTE: makefile falha     template isXlsx converte para <nome>.csv e le
+                                                                     <nome>.unix_utf8.csv. python carrega 69016 e faz o
+                                                                     join (68919 parcels); CutGeo oficial TEM os dados
+                                                                     do cadastro (ex. ref 01010030024 = python)
+BR SP Itu _pk0024.01
+   via, block, parcel (.TAB ogr2ogr)   IGUAL / EQUIVALENTE           parcel: 1 grupo de quase duplicados com outro
+                                                                     representante (any_load numera com row_number)
+   building                            EQUIVALENTE + 12 geometrias   yaml row_number() OVER () sem ORDER BY muda o
+                                                                     representante de quase duplicados; 3 aneis
+BR PE Recife _pk0010.01 (Latin-1)      IGUAL
+BR SP Jundiai _pk0025.01 (Latin-1)     IGUAL / EQUIVALENTE           geoaddress: yaml row_number() sem ORDER BY
+BR PR Toledo _pk0079.01
+   via, nsvia, block                   IGUAL
+   geoaddress (Multi Point)            DIFERENTE: mk 0, py 59251     any_load nao aceita MULTIPOINT; python explode em
+                                                                     POINT. CutGeo oficial: 59246 pontos (= python)
+CL LL PuertoMontt _pk0002.01           IGUAL                         (sql_view com $'' expandido igual ao make)
+CL _pk0004.01 (45 arquivos MANZANA)    DIFERENTE: python +1          1 quadra com anel (mesmo caso de Joinville); a
+                                                                     numeracao ficou igual com a correcao da ordem do find
+AR X VillaGiardino _pk0002.01          EQUIVALENTE
+PE CUS Cusco _pk0001.01
+   geoaddress                          (makefile parou antes)
+   address (xlsx) + join               DIFERENTE: makefile falha     mesmo defeito do template xlsx. python: 117257
+                                                                     linhas, 65420 pontos receberam dados do cadastro
+BR _pk0001.03 (xls)                    FALHA NOS DOIS                o zip so tem .xls/.ods; o template procura .csv
+CO _pk0006.02 (txt, partition_by)      makefile falha                template: copy_tabular_data sem charsetcopy poe
+                                                                     o '|' na posicao do encoding.
+                                       python (4h05, ate 13:07 UTC): so a 1a particao (divipola) entrou, 2138 de
+                                       2761 (623 duplicados); as outras 25 foram recusadas com "data ingested
+                                       before": o python passava p_check_file_id_exist=true no any_load_loop e o
+                                       template passa false. Corrigido no python01 (nao re-rodado: o any_load_loop
+                                       levou 4 h e os NOTICE so chegam no fim, sem tempo por particao). O ::text do yaml funcionou (sem erro int=text).
+
+PUBLICACAO (mesmo CALL oficial) ingest21 (makefile) x ingest20 (python), 16 pacotes
+  IGUAL ou EQUIVALENTE em todos os layers, exceto os mesmos casos da ingestao (Joinville block/parcel, Caxias parcel,
+  Itu building/parcel, GovernadorValadares parcel, Toledo geoaddress, CL block).
+  Contra o CutGeo oficial (BR, de 2023): geoaddress/via de PortoAlegre, Araucaria, RibeiraoPreto via, RioBranco via,
+  Bage via, Recife via, Toledo via = IGUAL. O resto difere tambem do makefile de hoje (yaml mudou depois, ex.
+  Joinville block hoje tem 'yes' AS building; simplificacao de vertices em outra versao de GEOS) -> nao mede o python.
+
+BASH (bash01 = makefile oficial via script) x make direto: IGUAL em 16 de 17. Cusco: bash01 carrega tambem o
+  geoaddress porque roda layer por layer (o make all_layers para no primeiro erro).
+
+CORRECOES FEITAS HOJE NO PYTHON (todas para ficar igual ao oficial)
+  1. load_shp: --config OGR_ORGANIZE_POLYGONS DEFAULT. Sem a opcao o driver shapefile do GDAL 3.13 juntava aneis de
+     outro jeito (RioBranco: 43 "Nested shells"); com ela a tabela bruta e byte a byte igual a do shp2pgsql.
+  2. dg_common: optim.jsonb_mustache_prepare troca " por U+130C+"9" em sql_select/sql_view e o
+     optim.generate_makefile desfaz no fim; o python nao desfazia (Cusco falhava). NAO era preciso mudar o yaml do
+     Cusco (nao foi mudado).
+  3. find_sources: layer com varios arquivos usa o proprio find -path do template (mesma ordem e mesmo primeiro
+     arquivo, que da o nome do componente). CL _pk0004.01 ficou com a mesma numeracao.
+  4. bash_comum.sh: TERM=xterm sempre (ssh sem tty traz TERM=dumb e o tput do makefile falha); primeiro makefile de
+     pacote que nao tem (CL, AR) pelo mesmo comando do alvo me + sudo chmod 777.
+
+DIVERGENCIAS DO PYTHON QUE FICAM (resultado igual ao oficial publicado ou cobre mais casos)
+  - ogr2ogr no lugar do shp2pgsql: 4 geometrias com anel errado no arquivo (Joinville 2, Caxias 2) e 1 no CL entram
+    validas no python e sao descartadas no oficial. Nenhuma opcao do ogr2ogr reproduz o shp2pgsql nesses casos.
+  - campo _logradour (Joinville): python mantem o nome, como a publicacao oficial; o shp2pgsql de hoje nao.
+  - Multi Point (Toledo): python explode em POINT, como a publicacao oficial.
+  - xlsx (GovernadorValadares, Cusco): python converte e carrega; o template tem o defeito .csv x .unix_utf8.csv.
+  - txt sem charset valido (CO): python converte Latin-1 para UTF-8 e chama copy_tabular_data com encoding.
+
+YAML
+  CO _pk0006.02: divipola ::text + comentario de uma linha assinado (autorizado). NAO commitado ainda: o makefile
+  falha antes da particao (defeito do template), entao so o python pode confirmar a mudanca.
+  Cusco: nao alterado (o problema era o python).
+
+COMMIT
+  preserv 28ad84a (local, sem push), autor Carlos Henrique Rebollo: airflow/ (python01, dg_common, bash/, sql/,
+  README, TESTES, VALIDACAO). Fora do commit: run*.sh (wrappers pessoais), __pycache__.
+
+DECISOES DO CARLOS
+  1. Push do commit 28ad84a para github.com/digital-guard/preserv?
+  2. Defeitos dos templates oficiais encontrados (xlsx .csv x .unix_utf8.csv; copy_tabular_data sem charsetcopy;
+     shp2pgsql renomeando _logradour): corrigir os templates/yaml ou deixar?
+  3. _pk0001.03 (.xls/.ods): converter (yaml/template) ou deixar fora?
+  4. CO _pk0003 geoaddress (linhas com numero): deixar fora ou ST_Centroid no yaml? (pendente de ontem)
+  5. Pacotes grandes (_pk0001.05 CNEFE, MX, CO _pk0006.02): any_load_loop muito lento (ver CO abaixo).
+  6. bash01: sem filtro de layer, chamar "make all_layers" (1 extracao) em vez de layer por layer (Itu 853 s x 128 s)?
+     Muda o comportamento em caso de erro (para no primeiro, como o make).
