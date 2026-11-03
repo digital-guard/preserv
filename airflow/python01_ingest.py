@@ -461,7 +461,7 @@ def any_load(conn, item, fileref, target, tabcols, is_first, dry):
     part = prep.get("partition_by") or lconf.get("partition_by")
     if part:
         # como o template common001_pgAny_load: p_check_file_id_exist=false no any_load_loop, senao a 2a particao
-        # em diante e recusada ("data ingested before"; validado em 2026-11-03 no CO _pk0006.02: 25 de 26 recusadas)
+        # em diante e recusada ("data ingested before"; validado em 2026-11-03 no CO _pk0006.02: 1122 de 1123 particoes recusadas)
         dg.sql(conn, "CALL ingest.any_load_loop(%s, %s, %s, %s, %s::bigint, %s, %s::text[], %s, %s, %s, 'geom', true, %s)",
                args[:-1] + (False, str(part)), fetch=False, dry_run=dry)
         return f"any_load_loop partition_by={part}"

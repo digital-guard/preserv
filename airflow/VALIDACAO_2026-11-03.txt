@@ -223,7 +223,18 @@ PASSO 5 - SCRIPTS BASH (09:55)
      Tempo: bash01 chama "make <layer>" por layer; cada chamada passa por makedirs -> clean_sandbox e extrai de novo
        (Itu 853 s x 128 s do make all_layers). Melhoria possivel: sem filtro de layer, chamar "make all_layers".
 
-13:07 UTC  CO _pk0006.02 python01 terminou (rc=0, 14742 s; any_load_loop 14691 s). Entraram 2138 de 2761 (so a 1a
-           particao). As outras 25 deram "ERROR: file-read problem or data ingested before": o python passava
+13:07 UTC  CO _pk0006.02 python01 terminou (rc=0, 14742 s; any_load_loop 14691 s). Entraram 2138 de 2761 (so a 1a de
+           1123 particoes; view com 22.822.941 linhas). As outras 1122 (~13 s cada; o log so mostra 25 porque o
+           psycopg guarda os ultimos 50 notices) deram "ERROR: file-read problem or data ingested before": o python passava
            p_check_file_id_exist=true e o template common001_pgAny_load passa false no any_load_loop. python01
            corrigido (False no any_load_loop). Nao re-rodado. O divipola ::text do yaml nao deu erro int=text.
+
+CO _pk0006.02 - python01 (09:02-13:07 UTC, rc=0, 14742 s)
+  resultado: geoaddress ok, mas so 2138 aceitas de 2761. A view vw1_pk17000000602101_p1_geoaddress tem 22.822.941
+  linhas e 1123 valores de divipola. O python passava p_check_file_id_exist=true ao any_load_loop; o template
+  (common001_pgAny_load.mustache) passa false. A 1a particao criou o componente (file_id 261) e as 1122 seguintes
+  voltaram "ERROR: file-read problem or data ingested before" (~13 s cada: o SELECT da particao varre a view).
+  O log so mostra 25 particoes porque o psycopg guarda os ultimos 50 notices.
+  A particao com divipola ::text funcionou (nenhum erro int = text) -> a mudanca do yaml esta certa.
+  Correcao no python01 (any_load): false fixo no any_load_loop (feita as 13:11 UTC na sessao airflow01-af, conferida aqui).
+  Nova rodada: aguardando confirmacao da outra sessao para nao rodar duas vezes no mesmo banco.

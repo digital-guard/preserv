@@ -68,11 +68,11 @@ PE CUS Cusco _pk0001.01
 BR _pk0001.03 (xls)                    FALHA NOS DOIS                o zip so tem .xls/.ods; o template procura .csv
 CO _pk0006.02 (txt, partition_by)      makefile falha                template: copy_tabular_data sem charsetcopy poe
                                                                      o '|' na posicao do encoding.
-                                       python (4h05, ate 13:07 UTC): so a 1a particao (divipola) entrou, 2138 de
-                                       2761 (623 duplicados); as outras 25 foram recusadas com "data ingested
+                                       python (4h05, ate 13:07 UTC): view com 22.822.941 linhas em 1123 particoes
+                                       (divipola); so a 1a entrou, 2138 de 2761 (623 duplicados); as outras 1122
+                                       (~13 s cada) foram recusadas com "data ingested
                                        before": o python passava p_check_file_id_exist=true no any_load_loop e o
-                                       template passa false. Corrigido no python01 (nao re-rodado: o any_load_loop
-                                       levou 4 h e os NOTICE so chegam no fim, sem tempo por particao). O ::text do yaml funcionou (sem erro int=text).
+                                       template passa false. Corrigido no python01 (nao re-rodado, aguarda o Carlos). O ::text do yaml funcionou (sem erro int=text).
 
 PUBLICACAO (mesmo CALL oficial) ingest21 (makefile) x ingest20 (python), 16 pacotes
   IGUAL ou EQUIVALENTE em todos os layers, exceto os mesmos casos da ingestao (Joinville block/parcel, Caxias parcel,
