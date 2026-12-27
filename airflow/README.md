@@ -132,7 +132,7 @@ também é mantido (`--clean-sandbox` apaga; `--drop-tables` remove os objetos n
   | `txt2sql` | `ingest.copy_tabular_data` |
   | `osm2sql` | não suportado aqui |
 
-- `ogr2ogr` para `shp2sql`, `shp2sqlparalell`, `gdb2sql`, `geojson2sql`, `ogr2ogr`,
+- `ogr2ogr` para `shp2sql`, `shp2sqlparalell`, `gdb2sql` e `ogr2ogr`,
   com a convenção do `shp2pgsql` (`gid`, `geom`, nomes em minúsculas, `PROMOTE_TO_MULTI`)
   para que os `sql_view` dos yamls continuem válidos. Carrega no CRS nativo (`-a_srs` vem
   de `srid`/`srid_proj`, sem reprojetar) para que `st_area`/`st_length` nos `sql_view`
@@ -151,6 +151,22 @@ também é mantido (`--clean-sandbox` apaga; `--drop-tables` remove os objetos n
 - Aprovação é humana: o disparo da DAG seguinte (ou `--approve` no python03) é o gate.
 - Container Postgres não monta `/var/www`; por isso o tamanho dos zips é lido no host,
   nunca pelo servidor.
+
+### Onde informar o sistema de referência da fonte?
+
+Para os métodos que usam `ogr2ogr`, o código EPSG pode ser definido no próprio
+layer (por exemplo, `codec: SHP;srid=31984`). Se a fonte usa uma projeção local
+sem código EPSG, informe a string PROJ em `srid_proj` na raiz do `make_conf.yaml`,
+como no [pacote de Porto Alegre](https://github.com/digital-guard/preserv-BR/blob/main/data/RS/PortoAlegre/_pk0018.01/make_conf.yaml).
+Um `srid` positivo menor que 900000 resolvido para o layer tem prioridade sobre
+`srid_proj` em [`srs_args`](python01_ingest.py).
+
+A ingestão em Python não consulta [`SRID_extras.yaml`](../data/SRID_extras.yaml).
+O número local `952013` desse arquivo, por exemplo, não substitui a string PROJ
+de Porto Alegre. Para projeções usadas também fora da ingestão, confira o código
+nas [definições da pubLib](https://github.com/AddressForAll/pg_pubLib-v1/blob/main/src/pubLib05pgis-extraSRID.sql).
+Para o Albers do IBGE, a pubLib e o [SQL do Preserv](../src/1.sql) usam `10857`,
+enquanto o YAML lista `952019`.
 
 ## Airflow
 
